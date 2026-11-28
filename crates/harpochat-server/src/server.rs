@@ -29,7 +29,7 @@ use crate::cover::{self, frame_or_padding, os_uniform, Rate, Shaper};
 use crate::membership::{Changes, Membership};
 use crate::net::{self, NetError, RateLimit};
 use crate::node::Node;
-use crate::peers::Peers;
+use crate::peers::{OwnDirectory, Peers};
 use crate::router::{Clock, Router};
 use crate::service::MailboxService;
 use crate::sponsor::Sponsor;
@@ -135,10 +135,17 @@ impl Server {
     pub fn new(node: Node, clock: Clock) -> Result<Self, NetError> {
         let (tx, rx) = mpsc::channel(INBOUND_QUEUE);
         let (gtx, grx) = mpsc::channel(GOSSIP_QUEUE);
+        let node = Arc::new(node);
+        let membership = Arc::new(Membership::new(&node));
+        let own_directory: OwnDirectory = {
+            let (node, membership, clock) = (node.clone(), membership.clone(), clock.clone());
+            Arc::new(move || cbor::to_vec(&membership.directory(&node, clock())))
+        };
         let peers = Arc::new(Peers::new(
             &node.keys,
             tx,
             gtx,
+            own_directory,
             node.config.cover.node_link_rate,
         ));
         let initial = initial_peers(&node)?;
@@ -154,9 +161,9 @@ impl Server {
             clock,
         ));
         Ok(Self {
-            membership: Arc::new(Membership::new(&node)),
+            membership,
             sponsor: Arc::new(Sponsor::new(&node)),
-            node: Arc::new(node),
+            node,
             router,
             peers,
             statics: Arc::new(statics),
@@ -340,6 +347,10 @@ async fn handle_link(
         net::accept(tcp, &tls, &node.keys.noise, &node.keys.identity).await?;
     drop(handshake_slot);
     let is_node = peer.node_id.is_some_and(|id| peers.is_peer(&id));
+    // A node this view does not hold proved its identity: after a restart
+    // (the view lives in RAM) the nodes that dial in are forgotten. Ask it
+    // once for its directory, to learn it back from its own entry (E24).
+    let mut learn = peer.node_id.filter(|_| !is_node);
     let cfg: &Cover = &node.config.cover;
     // Node links are shaped by the peer's own dialler; only the phone
     // downlink is shaped here.
@@ -366,6 +377,12 @@ async fn handle_link(
         })
     };
 
+    if learn.is_some() {
+        let _ = tx.try_send(LinkFrame {
+            kind: FrameKind::DirectoryReq,
+            body: Vec::new(),
+        });
+    }
     let mut limit = if is_node {
         RateLimit::new(NODE_RATE, NODE_BURST)
     } else {
@@ -401,6 +418,17 @@ async fn handle_link(
                 };
                 let hz = f64::from(mhz) / 1000.0;
                 rate.set_hz(hz.clamp(cfg.phone_link_rate_min, cfg.phone_link_rate_max));
+            }
+            FrameKind::Directory => {
+                if let Some(id) = learn.take() {
+                    if let Ok(d) = cbor::from_slice::<Signed<Directory>>(&frame.body, 1 << 20) {
+                        let changes = membership.learn_from(&d, &id, router.now());
+                        if !changes.added.is_empty() {
+                            tracing::info!("nœud réappris sur son lien entrant");
+                        }
+                        apply(&peers, &statics, changes);
+                    }
+                }
             }
             FrameKind::DirectoryReq => {
                 let dir = membership.directory(&node, router.now());
