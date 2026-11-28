@@ -224,3 +224,67 @@ after {after:?}"
     wait_directory(&j, &roots, "K gone at J", |n| !ids(n).contains(&k.id)).await;
     assert!(!j.membership.is_member(&k.id));
 }
+
+/// Bind `addr` again once the stopped node has released it.
+async fn rebind(addr: SocketAddr) -> TcpListener {
+    for _ in 0..100 {
+        if let Ok(l) = TcpListener::bind(addr).await {
+            return l;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("{addr} never released");
+}
+
+/// The view lives in RAM: a restarted root has forgotten every node. The
+/// nodes dial it back (it is in their configuration) and it learns them
+/// back from their own entries, then the rest by gossip (E24).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn restarted_root_learns_the_mesh_back() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (r_dir, j_dir, k_dir) = (
+        tmp.path().join("r"),
+        tmp.path().join("j"),
+        tmp.path().join("k"),
+    );
+    let (r_listener, r_ep) = bind().await;
+    std::fs::create_dir_all(&r_dir).unwrap();
+    let r_keys = NodeKeys::generate();
+    keystore::save(&r_dir, &r_keys).unwrap();
+    let mut c = Config::default();
+    c.node.root = true;
+    c.node.public_endpoints = vec![r_ep];
+    c.cover = fast_cover();
+    c.save(&r_dir).unwrap();
+    let roots = [r_keys.identity.public()];
+
+    // Chain K ← J ← R, as in `join_chain_and_revoke`.
+    let token = token_from(&r_dir);
+    let r = start(&r_dir, r_listener);
+    let (j_listener, j_ep) = bind().await;
+    join_mesh(&j_dir, &token, vec![j_ep], now()).await.unwrap();
+    speed_up(&j_dir);
+    let j = start(&j_dir, j_listener);
+    wait_directory(&r, &roots, "J at R", |n| n.len() == 2).await;
+    let token = token_from(&j_dir);
+    let (k_listener, k_ep) = bind().await;
+    join_mesh(&k_dir, &token, vec![k_ep], now()).await.unwrap();
+    speed_up(&k_dir);
+    let k = start(&k_dir, k_listener);
+    wait_directory(&r, &roots, "K at R", |n| n.len() == 3).await;
+
+    // R restarts on the same address, with an empty view.
+    let addr = r.addr;
+    drop(r);
+    let r = start(&r_dir, rebind(addr).await);
+    let nodes = wait_directory(&r, &roots, "J and K back at R", |n| n.len() == 3).await;
+    assert!(ids(&nodes).contains(&j.id) && ids(&nodes).contains(&k.id));
+    // And R links to them again (node links, not phone links).
+    for _ in 0..120 {
+        if r.peers.is_peer(&j.id) && r.peers.is_peer(&k.id) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    panic!("R never linked back to J and K");
+}

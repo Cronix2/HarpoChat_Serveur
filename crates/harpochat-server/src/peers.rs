@@ -13,7 +13,10 @@
 //!
 //! Peers are the configured `[[peers]]` and `[[roots]]`, plus every node the
 //! membership view verifies (gossip). Each outbound link pulls the peer's
-//! directory every `GOSSIP_EVERY` and hands it to the gossip channel.
+//! directory every `GOSSIP_EVERY` and hands it to the gossip channel. It
+//! also answers the peer's own `DirectoryReq` with this node's directory:
+//! a peer that restarted has forgotten us (its view lives in RAM) and
+//! learns us back that way (E24).
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -45,29 +48,36 @@ struct Peer {
     up: Arc<AtomicBool>,
 }
 
+/// This node's signed directory, CBOR-encoded, as served to peers.
+pub type OwnDirectory = Arc<dyn Fn() -> Vec<u8> + Send + Sync>;
+
 /// The peer table of a node.
 pub struct Peers {
     keys: Option<NodeKeys>,
     inbound: mpsc::Sender<Vec<u8>>,
     gossip: mpsc::Sender<Vec<u8>>,
+    own_directory: OwnDirectory,
     link_rate: f64,
     by_addr: RwLock<HashMap<[u8; 32], Peer>>,
 }
 
 impl Peers {
     /// Empty table. Packets peers send back on our outbound links go to
-    /// `inbound`, their directories to `gossip`; links are shaped at
-    /// `link_rate` frames per second (0 = unshaped).
+    /// `inbound`, their directories to `gossip`; a peer asking for ours
+    /// gets `own_directory`. Links are shaped at `link_rate` frames per
+    /// second (0 = unshaped).
     pub fn new(
         keys: &NodeKeys,
         inbound: mpsc::Sender<Vec<u8>>,
         gossip: mpsc::Sender<Vec<u8>>,
+        own_directory: OwnDirectory,
         link_rate: f64,
     ) -> Self {
         Self {
             keys: Some(keys.clone()),
             inbound,
             gossip,
+            own_directory,
             link_rate,
             by_addr: RwLock::new(HashMap::new()),
         }
@@ -81,6 +91,7 @@ impl Peers {
             keys: None,
             inbound,
             gossip,
+            own_directory: Arc::new(Vec::new),
             link_rate: 0.0,
             by_addr: RwLock::new(HashMap::new()),
         }
@@ -108,6 +119,7 @@ impl Peers {
             Outputs {
                 inbound: self.inbound.clone(),
                 gossip: self.gossip.clone(),
+                own_directory: self.own_directory.clone(),
             },
             Arc::new(Rate::new(self.link_rate)),
             up.clone(),
@@ -186,6 +198,7 @@ impl Drop for Peers {
 struct Outputs {
     inbound: mpsc::Sender<Vec<u8>>,
     gossip: mpsc::Sender<Vec<u8>>,
+    own_directory: OwnDirectory,
 }
 
 fn directory_req() -> LinkFrame {
@@ -230,9 +243,13 @@ async fn dialler(
         };
         backoff = BACKOFF_MIN;
         up.store(true, Ordering::Relaxed);
+        // The peer asks for our directory: at most one answer pending.
+        let (asked, mut asks) = mpsc::channel::<()>(1);
         // Aborted when this iteration ends (link lost or dialler aborted).
         let mut read_task = AbortOnDrop({
-            let Outputs { inbound, gossip } = out.clone();
+            let Outputs {
+                inbound, gossip, ..
+            } = out.clone();
             tokio::spawn(async move {
                 while let Ok((_, frame)) = reader.recv().await {
                     match frame.kind {
@@ -241,6 +258,9 @@ async fn dialler(
                         }
                         FrameKind::Directory => {
                             let _ = gossip.try_send(frame.body);
+                        }
+                        FrameKind::DirectoryReq => {
+                            let _ = asked.try_send(());
                         }
                         _ => {}
                     }
@@ -260,6 +280,15 @@ async fn dialler(
                 }
                 _ = pull.tick() => {
                     if writer.send(&directory_req(), SizeClass::Small).await.is_err() {
+                        break;
+                    }
+                }
+                Some(()) = asks.recv() => {
+                    let frame = LinkFrame {
+                        kind: FrameKind::Directory,
+                        body: (out.own_directory)(),
+                    };
+                    if writer.send(&frame, SizeClass::Large).await.is_err() {
                         break;
                     }
                 }
@@ -317,7 +346,7 @@ mod tests {
     fn table(keys: &NodeKeys) -> Peers {
         let (tx, _rx) = mpsc::channel(8);
         let (g, _grx) = mpsc::channel(8);
-        Peers::new(keys, tx, g, 0.0)
+        Peers::new(keys, tx, g, Arc::new(Vec::new), 0.0)
     }
 
     #[tokio::test]

@@ -172,6 +172,30 @@ impl Membership {
         self.reverify(&mut st, now)
     }
 
+    /// Learn a node back from the directory it sent on a link where it
+    /// proved identity `from` (this node's view lives in RAM: a restart
+    /// forgets the nodes that dial in). Only the entry `from` signs about
+    /// itself is taken, and kept only if its chain reaches a root; the rest
+    /// of the mesh then comes by gossip with it.
+    pub fn learn_from(&self, dir: &Signed<Directory>, from: &[u8; 32], now: u64) -> Changes {
+        let Ok(d) = dir.verify() else {
+            return Changes::default();
+        };
+        if d.v != VERSION || d.issuer != *from || *from == self.own {
+            return Changes::default();
+        }
+        let Some(e) = d
+            .entries
+            .into_iter()
+            .find(|e| e.descriptor.peek().is_ok_and(|x| x.id_pub == *from))
+        else {
+            return Changes::default();
+        };
+        let mut st = self.state.lock().expect("membership");
+        self.add_entry(&mut st, e, true);
+        self.reverify(&mut st, now)
+    }
+
     /// Add an entry this node vouched for itself.
     pub fn insert(&self, entry: DirectoryEntry, now: u64) -> Changes {
         let mut st = self.state.lock().expect("membership");
@@ -344,6 +368,39 @@ mod tests {
                 revocations: revs,
             },
         )
+    }
+
+    #[test]
+    fn learn_from_takes_only_the_proven_nodes_own_entry() {
+        let root_keys = NodeKeys::generate();
+        let m = Membership::new(&root_node(&root_keys));
+        let r = &root_keys.identity;
+        let (a, b, stranger) = (
+            SigningKey::generate(),
+            SigningKey::generate(),
+            SigningKey::generate(),
+        );
+        let entry = |k: &SigningKey, chain| DirectoryEntry {
+            descriptor: desc(k, NOW + 900),
+            chain,
+        };
+        let a_dir = directory_of(
+            &a,
+            vec![entry(&a, vec![vouch(r, &a)]), entry(&b, vec![vouch(r, &b)])],
+            vec![],
+        );
+        // Not the node that proved its identity on the link: ignored.
+        assert_eq!(m.learn_from(&a_dir, &b.public(), NOW), Changes::default());
+        // A's own entry only; B comes later by gossip with A.
+        let ch = m.learn_from(&a_dir, &a.public(), NOW);
+        assert_eq!(ch.added, vec![(a.public(), Some("10.0.0.1:443".into()))]);
+        assert!(!m.is_member(&b.public()));
+        // A node no root vouches for is not learnt.
+        let s_dir = directory_of(&stranger, vec![entry(&stranger, vec![])], vec![]);
+        assert_eq!(
+            m.learn_from(&s_dir, &stranger.public(), NOW),
+            Changes::default()
+        );
     }
 
     #[test]
