@@ -56,6 +56,9 @@ pub enum Message {
         max: u16,
         /// Serialized SURBs for the answer.
         surbs: Vec<Vec<u8>>,
+        /// Only blobs that arrived after this one (E26); from the oldest
+        /// if it is no longer held. `None`: from the oldest.
+        after: Option<[u8; 16]>,
     },
     /// 0x03 — delete blobs after reception.
     Ack {
@@ -80,6 +83,10 @@ pub enum Message {
         surbs: Vec<Vec<u8>>,
         /// Subscription end (unix seconds).
         until: u64,
+        /// Subscriber token (E25): each token gets its own SURB stock and
+        /// its own PUSH, so several clients sharing a mailbox are all
+        /// served. `None`: the mailbox's single anonymous stock.
+        subscriber: Option<[u8; 16]>,
     },
     /// 0x10 — answer to FETCH, sent through a SURB.
     FetchResponse {
@@ -150,6 +157,8 @@ struct FetchBody {
     max: u16,
     #[serde(with = "cbor::vec_bytes")]
     surbs: Vec<Vec<u8>>,
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "opt_id")]
+    after: Option<[u8; 16]>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -175,6 +184,28 @@ struct SubscribeBody {
     #[serde(with = "cbor::vec_bytes")]
     surbs: Vec<Vec<u8>>,
     until: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "opt_id")]
+    subscriber: Option<[u8; 16]>,
+}
+
+/// An optional 16-byte identifier as a CBOR byte string. Omitted when
+/// absent, so messages without it encode exactly as before.
+mod opt_id {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(v: &Option<[u8; 16]>, s: S) -> Result<S::Ok, S::Error> {
+        match v {
+            Some(id) => s.serialize_bytes(id),
+            None => s.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<[u8; 16]>, D::Error> {
+        let b = serde_bytes::ByteBuf::deserialize(d)?;
+        <[u8; 16]>::try_from(b.as_slice())
+            .map(Some)
+            .map_err(|_| serde::de::Error::invalid_length(b.len(), &"16 bytes"))
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -217,11 +248,13 @@ pub fn encode(msg: &Message) -> Vec<u8> {
             read_auth,
             max,
             surbs,
+            after,
         } => cbor::to_vec(&FetchBody {
             mailbox_id,
             read_auth,
             max,
             surbs,
+            after,
         }),
         Message::Ack {
             mailbox_id,
@@ -238,11 +271,13 @@ pub fn encode(msg: &Message) -> Vec<u8> {
             read_auth,
             surbs,
             until,
+            subscriber,
         } => cbor::to_vec(&SubscribeBody {
             mailbox_id,
             read_auth,
             surbs,
             until,
+            subscriber,
         }),
         Message::FetchResponse { blobs, more } => cbor::to_vec(&FetchResponseBody { blobs, more }),
         Message::Push { mailbox_id, blobs } => cbor::to_vec(&PushBody { mailbox_id, blobs }),
@@ -295,6 +330,7 @@ pub fn decode(bytes: &[u8]) -> Result<Message> {
                 read_auth: p.read_auth,
                 max: p.max,
                 surbs: p.surbs,
+                after: p.after,
             }
         }
         0x03 => {
@@ -322,6 +358,7 @@ pub fn decode(bytes: &[u8]) -> Result<Message> {
                 read_auth: p.read_auth,
                 surbs: p.surbs,
                 until: p.until,
+                subscriber: p.subscriber,
             }
         }
         0x10 => {
@@ -353,18 +390,34 @@ pub fn decode(bytes: &[u8]) -> Result<Message> {
 }
 
 /// The data a read authorisation is bound to (see [`ReadOp`]), or `None`
-/// for messages that carry no read authorisation.
+/// for messages that carry no read authorisation. The optional `after`
+/// (FETCH) and `subscriber` (SUBSCRIBE) come last, only when present: a
+/// message without them is bound exactly as before. SURBs have a fixed
+/// length (the node refuses others), so the bound stays unambiguous.
 pub fn read_bound(msg: &Message) -> Option<(ReadOp, Vec<u8>)> {
     match msg {
-        Message::Fetch { max, surbs, .. } => {
+        Message::Fetch {
+            max, surbs, after, ..
+        } => {
             let mut b = max.to_be_bytes().to_vec();
             surbs.iter().for_each(|s| b.extend_from_slice(s));
+            if let Some(id) = after {
+                b.extend_from_slice(id);
+            }
             Some((ReadOp::Fetch, b))
         }
         Message::Ack { blob_ids, .. } => Some((ReadOp::Ack, blob_ids.concat())),
-        Message::Subscribe { surbs, until, .. } => {
+        Message::Subscribe {
+            surbs,
+            until,
+            subscriber,
+            ..
+        } => {
             let mut b = until.to_be_bytes().to_vec();
             surbs.iter().for_each(|s| b.extend_from_slice(s));
+            if let Some(t) = subscriber {
+                b.extend_from_slice(t);
+            }
             Some((ReadOp::Subscribe, b))
         }
         _ => None,
@@ -407,6 +460,7 @@ mod tests {
             read_auth: sign_read(&k, ReadOp::Fetch, b"", 1, [3; 16]),
             max: 5,
             surbs: vec![vec![1; 10], vec![2; 10]],
+            after: None,
         });
     }
 
@@ -434,6 +488,7 @@ mod tests {
             read_auth: sign_read(&k, ReadOp::Subscribe, b"", 1, [3; 16]),
             surbs: vec![vec![4; 20]],
             until: 99,
+            subscriber: None,
         });
     }
 
@@ -487,6 +542,7 @@ mod tests {
                     read_auth: ra.clone(),
                     max: 1,
                     surbs: vec![],
+                    after: None,
                 },
                 0x02,
             ),
@@ -506,6 +562,7 @@ mod tests {
                     read_auth: ra,
                     surbs: vec![],
                     until: 0,
+                    subscriber: None,
                 },
                 0x06,
             ),
@@ -577,6 +634,7 @@ mod tests {
             read_auth: sign_read(&k, ReadOp::Fetch, b"", 1, [3; 16]),
             max: 1,
             surbs: vec![vec![0; 4]; MAX_SURBS + 1],
+            after: None,
         };
         assert_eq!(decode(&encode(&m)), Err(CoreError::TooLarge));
     }
@@ -600,6 +658,7 @@ mod tests {
             read_auth: sign_read(&k, ReadOp::Fetch, b"", 1, [3; 16]),
             max: 5,
             surbs: vec![vec![0xA1, 0xA2], vec![0xB1]],
+            after: None,
         };
         assert_eq!(
             read_bound(&fetch),
@@ -618,6 +677,7 @@ mod tests {
             read_auth: sign_read(&k, ReadOp::Subscribe, b"", 1, [3; 16]),
             surbs: vec![vec![7]],
             until: 0x0102,
+            subscriber: None,
         };
         assert_eq!(
             read_bound(&sub),
@@ -631,5 +691,85 @@ mod tests {
         fn decoders_never_panic(bytes in proptest::collection::vec(any::<u8>(), 0..4096)) {
             let _ = decode(&bytes);
         }
+    }
+
+    #[test]
+    fn optional_ids_roundtrip_and_leave_old_messages_unchanged() {
+        let k = keys();
+        let ra = sign_read(&k, ReadOp::Fetch, b"", 1, [3; 16]);
+        let fetch = |after| Message::Fetch {
+            mailbox_id: k.mailbox_id(),
+            read_auth: ra.clone(),
+            max: 5,
+            surbs: vec![vec![0xA1; 4]],
+            after,
+        };
+        let sub = |subscriber| Message::Subscribe {
+            mailbox_id: k.mailbox_id(),
+            read_auth: ra.clone(),
+            surbs: vec![vec![0xA1; 4]],
+            until: 9,
+            subscriber,
+        };
+        rt(fetch(Some([7; 16])));
+        rt(sub(Some([8; 16])));
+        // Without the field: the body has exactly the fields it had before.
+        #[derive(Serialize)]
+        struct OldFetch<'a> {
+            #[serde(with = "serde_bytes")]
+            mailbox_id: [u8; 32],
+            read_auth: &'a crate::mailbox::ReadAuth,
+            max: u16,
+            #[serde(with = "cbor::vec_bytes")]
+            surbs: Vec<Vec<u8>>,
+        }
+        let old = cbor::to_vec(&OldFetch {
+            mailbox_id: k.mailbox_id(),
+            read_auth: &ra,
+            max: 5,
+            surbs: vec![vec![0xA1; 4]],
+        });
+        let env = cbor::to_vec(&Envelope {
+            v: VERSION,
+            ty: 0x02,
+            body: old,
+        });
+        assert_eq!(encode(&fetch(None)), env);
+        // Bound: unchanged without the field, extended with it.
+        let (_, b0) = read_bound(&fetch(None)).unwrap();
+        let (_, b1) = read_bound(&fetch(Some([7; 16]))).unwrap();
+        assert_eq!(b1, [b0, vec![7; 16]].concat());
+        let (_, s0) = read_bound(&sub(None)).unwrap();
+        let (_, s1) = read_bound(&sub(Some([8; 16]))).unwrap();
+        assert_eq!(s1, [s0, vec![8; 16]].concat());
+    }
+
+    #[test]
+    fn optional_id_of_wrong_length_is_malformed() {
+        #[derive(Serialize)]
+        struct BadFetch {
+            #[serde(with = "serde_bytes")]
+            mailbox_id: [u8; 32],
+            read_auth: crate::mailbox::ReadAuth,
+            max: u16,
+            #[serde(with = "cbor::vec_bytes")]
+            surbs: Vec<Vec<u8>>,
+            #[serde(with = "serde_bytes")]
+            after: Vec<u8>,
+        }
+        let k = keys();
+        let body = cbor::to_vec(&BadFetch {
+            mailbox_id: k.mailbox_id(),
+            read_auth: sign_read(&k, ReadOp::Fetch, b"", 1, [3; 16]),
+            max: 5,
+            surbs: vec![],
+            after: vec![1; 15],
+        });
+        let env = cbor::to_vec(&Envelope {
+            v: VERSION,
+            ty: 0x02,
+            body,
+        });
+        assert!(decode(&env).is_err());
     }
 }

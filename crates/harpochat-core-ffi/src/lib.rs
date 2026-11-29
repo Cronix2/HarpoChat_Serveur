@@ -26,7 +26,9 @@ use harpochat_core::{cbor, sphinx, CoreError};
 
 uniffi::setup_scaffolding!();
 
+pub mod megolm;
 pub mod olm;
+pub use megolm::{megolm_max_message_len, GroupDecrypted, GroupSession, InboundGroupSession};
 pub use olm::{OlmAccount, OlmEncrypted, OlmInbound, OlmSession};
 
 /// Errors returned to Kotlin.
@@ -244,12 +246,14 @@ fn signed_read(keys: &MailboxKeys, unsigned: Message, now: u64) -> FfiResult<Mes
             mailbox_id,
             max,
             surbs,
+            after,
             ..
         } => Message::Fetch {
             mailbox_id,
             read_auth: auth,
             max,
             surbs,
+            after,
         },
         Message::Ack {
             mailbox_id,
@@ -264,12 +268,14 @@ fn signed_read(keys: &MailboxKeys, unsigned: Message, now: u64) -> FfiResult<Mes
             mailbox_id,
             surbs,
             until,
+            subscriber,
             ..
         } => Message::Subscribe {
             mailbox_id,
             read_auth: auth,
             surbs,
             until,
+            subscriber,
         },
         _ => return Err(FfiError::InvalidArgument),
     })
@@ -293,13 +299,39 @@ pub fn build_fetch(
     surbs: Vec<Vec<u8>>,
     now_unix_secs: u64,
 ) -> FfiResult<Vec<u8>> {
+    fetch_message(keys, max, surbs, None, now_unix_secs)
+}
+
+/// Encoded FETCH envelope for the blobs that arrived after `after_blob_id`
+/// (16 bytes, from an earlier reply), oldest first (E26). If the mailbox no
+/// longer holds that blob (expired or acknowledged), every blob is returned.
+#[uniffi::export]
+pub fn build_fetch_after(
+    keys: &FfiMailboxKeys,
+    max: u16,
+    after_blob_id: Vec<u8>,
+    surbs: Vec<Vec<u8>>,
+    now_unix_secs: u64,
+) -> FfiResult<Vec<u8>> {
+    let after = fixed::<16>(&after_blob_id)?;
+    fetch_message(keys, max, surbs, Some(after), now_unix_secs)
+}
+
+fn fetch_message(
+    keys: &FfiMailboxKeys,
+    max: u16,
+    surbs: Vec<Vec<u8>>,
+    after: Option<[u8; 16]>,
+    now: u64,
+) -> FfiResult<Vec<u8>> {
     let unsigned = Message::Fetch {
         mailbox_id: keys.0.mailbox_id(),
         read_auth: placeholder_auth(&keys.0),
         max,
         surbs,
+        after,
     };
-    encode_checked(&signed_read(&keys.0, unsigned, now_unix_secs)?)
+    encode_checked(&signed_read(&keys.0, unsigned, now)?)
 }
 
 /// Encoded ACK envelope deleting `blob_ids` (16 bytes each).
@@ -329,13 +361,41 @@ pub fn build_subscribe(
     until_unix_secs: u64,
     now_unix_secs: u64,
 ) -> FfiResult<Vec<u8>> {
+    subscribe_message(keys, surbs, until_unix_secs, None, now_unix_secs)
+}
+
+/// Encoded SUBSCRIBE envelope with a subscriber token (16 random bytes,
+/// stable per client and mailbox), for a mailbox shared by several
+/// clients (E25): each token has its own SURB stock (4 at most, newest
+/// kept) and every PUT pushes to each token. Up to 32 tokens per mailbox.
+/// With `until` in the past, drops only this token's stock.
+#[uniffi::export]
+pub fn build_subscribe_with_token(
+    keys: &FfiMailboxKeys,
+    subscriber_token: Vec<u8>,
+    surbs: Vec<Vec<u8>>,
+    until_unix_secs: u64,
+    now_unix_secs: u64,
+) -> FfiResult<Vec<u8>> {
+    let token = fixed::<16>(&subscriber_token)?;
+    subscribe_message(keys, surbs, until_unix_secs, Some(token), now_unix_secs)
+}
+
+fn subscribe_message(
+    keys: &FfiMailboxKeys,
+    surbs: Vec<Vec<u8>>,
+    until: u64,
+    subscriber: Option<[u8; 16]>,
+    now: u64,
+) -> FfiResult<Vec<u8>> {
     let unsigned = Message::Subscribe {
         mailbox_id: keys.0.mailbox_id(),
         read_auth: placeholder_auth(&keys.0),
         surbs,
-        until: until_unix_secs,
+        until,
+        subscriber,
     };
-    encode_checked(&signed_read(&keys.0, unsigned, now_unix_secs)?)
+    encode_checked(&signed_read(&keys.0, unsigned, now)?)
 }
 
 /// Encoded DROP cover message.

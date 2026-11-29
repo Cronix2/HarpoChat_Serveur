@@ -324,6 +324,7 @@ fn subscribe_capacity() {
             read_auth: sign_read(&k, ReadOp::Subscribe, b"", 1_800_000_000, [3; 16]),
             surbs: vec![vec![0x5C; surb_len()]; n],
             until: 1_800_086_400,
+            subscriber: None,
         })
     };
     for class in [SizeClass::Small, SizeClass::Large] {

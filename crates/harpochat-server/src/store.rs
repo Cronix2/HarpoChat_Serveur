@@ -94,13 +94,25 @@ impl MailboxStore {
         Ok(id)
     }
 
-    /// Up to `max` non-expired blobs, oldest first. Non-destructive.
-    pub fn fetch(&self, mailbox_id: &[u8; 32], max: usize, now: u64) -> Vec<StoredBlob> {
+    /// Up to `max` non-expired blobs, oldest first, non-destructive. With
+    /// `after`, only the blobs that arrived after that one (E26), or all of
+    /// them if it is no longer held (expired or acknowledged).
+    pub fn fetch(
+        &self,
+        mailbox_id: &[u8; 32],
+        max: usize,
+        after: Option<[u8; 16]>,
+        now: u64,
+    ) -> Vec<StoredBlob> {
         self.boxes
             .get(mailbox_id)
             .map(|b| {
+                let skip = after
+                    .and_then(|id| b.entries.iter().position(|e| e.id == id))
+                    .map_or(0, |i| i + 1);
                 b.entries
                     .iter()
+                    .skip(skip)
                     .filter(|e| e.expires > now)
                     .take(max)
                     .map(|e| StoredBlob {
@@ -376,12 +388,12 @@ mod tests {
     fn put_fetch_ack_roundtrip() {
         let mut s = store();
         let id = s.put(BOX, b"ct".to_vec(), T0).unwrap();
-        let got = s.fetch(&BOX, 10, T0);
+        let got = s.fetch(&BOX, 10, None, T0);
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].id, id);
         assert_eq!(got[0].blob, b"ct");
         assert_eq!(s.ack(&BOX, &[id]), 1);
-        assert!(s.fetch(&BOX, 10, T0).is_empty());
+        assert!(s.fetch(&BOX, 10, None, T0).is_empty());
         assert_eq!(s.ram_bytes(), 0);
         assert_eq!(s.boxes(), 0);
     }
@@ -392,7 +404,7 @@ mod tests {
         let ids: Vec<_> = (0..5u8)
             .map(|i| s.put(BOX, vec![i], T0 + i as u64).unwrap())
             .collect();
-        let got = s.fetch(&BOX, 3, T0 + 10);
+        let got = s.fetch(&BOX, 3, None, T0 + 10);
         assert_eq!(
             got.iter().map(|b| b.id).collect::<Vec<_>>(),
             ids[..3].to_vec()
@@ -405,8 +417,8 @@ mod tests {
         let mut s = store();
         let ttl = Limits::default().blob_ttl_secs;
         s.put(BOX, b"x".to_vec(), T0).unwrap();
-        assert_eq!(s.fetch(&BOX, 10, T0 + ttl - 1).len(), 1);
-        assert!(s.fetch(&BOX, 10, T0 + ttl).is_empty());
+        assert_eq!(s.fetch(&BOX, 10, None, T0 + ttl - 1).len(), 1);
+        assert!(s.fetch(&BOX, 10, None, T0 + ttl).is_empty());
         assert_eq!(s.sweep(T0 + ttl), 1);
         assert_eq!(s.boxes(), 0);
         assert_eq!(s.ram_bytes(), 0);
@@ -422,7 +434,11 @@ mod tests {
         s.put(BOX, b"a".to_vec(), T0).unwrap();
         s.put(BOX, b"b".to_vec(), T0).unwrap();
         assert_eq!(s.put(BOX, b"c".to_vec(), T0), Err(Rejected::MailboxFull));
-        let blobs: Vec<_> = s.fetch(&BOX, 10, T0).into_iter().map(|b| b.blob).collect();
+        let blobs: Vec<_> = s
+            .fetch(&BOX, 10, None, T0)
+            .into_iter()
+            .map(|b| b.blob)
+            .collect();
         assert_eq!(blobs, vec![b"a".to_vec(), b"b".to_vec()]);
         // Another mailbox is unaffected.
         assert!(s.put([2; 32], b"c".to_vec(), T0).is_ok());
@@ -457,7 +473,7 @@ mod tests {
         s.put(BOX, b"a".to_vec(), T0).unwrap();
         assert_eq!(s.ack(&BOX, &[[9; 16]]), 0);
         assert_eq!(s.ack(&[7; 32], &[[9; 16]]), 0);
-        assert_eq!(s.fetch(&BOX, 10, T0).len(), 1);
+        assert_eq!(s.fetch(&BOX, 10, None, T0).len(), 1);
     }
 
     #[test]

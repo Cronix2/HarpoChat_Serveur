@@ -318,6 +318,7 @@ pub fn max_surbs_per_subscribe(class: SizeClass) -> usize {
             read_auth: sign_read(&keys, ReadOp::Subscribe, b"", u64::MAX, [0; 16]),
             surbs: vec![vec![0; surb_len()]; n],
             until: u64::MAX,
+            subscriber: None,
         };
         envelope::encode(&msg).len() <= max_message_len(class)
     };

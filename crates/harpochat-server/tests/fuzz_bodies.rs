@@ -73,6 +73,7 @@ fn seeds() -> Vec<Vec<u8>> {
         read_auth: sign_read(&k, ReadOp::Fetch, &[0, 0, 0, 8], NOW, [2; 16]),
         max: 8,
         surbs: vec![vec![9; sphinx::surb_len()]],
+        after: None,
     };
     let sponsor = SigningKey::generate();
     let token = encode_token(&Signed::sign(

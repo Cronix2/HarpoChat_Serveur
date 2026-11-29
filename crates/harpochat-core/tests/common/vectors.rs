@@ -98,6 +98,7 @@ pub fn compute(name: &str, i: &Value) -> Vec<u8> {
                 read_auth: sign_read(&k, ReadOp::Subscribe, b"", 0, [0; 16]),
                 surbs: surbs.clone(),
                 until,
+                subscriber: None,
             };
             let (op, bound) = envelope::read_bound(&msg).unwrap();
             envelope::encode(&Message::Subscribe {
@@ -105,6 +106,7 @@ pub fn compute(name: &str, i: &Value) -> Vec<u8> {
                 read_auth: sign_read(&k, op, &bound, num(i, "ts"), arr(i, "nonce")),
                 surbs,
                 until,
+                subscriber: None,
             })
         }
         "descriptor_signed" => {
