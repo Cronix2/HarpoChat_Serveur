@@ -100,6 +100,7 @@ impl Client {
             read_auth: sign_read(k, ReadOp::Fetch, b"", now, [0; 16]),
             max: 64,
             surbs: vec![surb.clone()],
+            after: None,
         };
         let (op, bound) = envelope::read_bound(&unsigned)?;
         self.send_message(&Message::Fetch {
@@ -107,6 +108,7 @@ impl Client {
             read_auth: sign_read(k, op, &bound, now, random_bytes()),
             max: 64,
             surbs: vec![surb],
+            after: None,
         })
         .await
         .ok()?;

@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Mailbox semantics over `envelope::Message` (spec §7.2–7.5).
 //!
-//! Real time (spec §7.5): a `SUBSCRIBE` deposits SURBs for a mailbox. Each
-//! accepted `PUT` then consumes one to push the blob (`PUSH`), or a
-//! `NOTIFY{pending}` when the blob does not fit a Small reply. The blob stays
+//! Real time (spec §7.5): a `SUBSCRIBE` deposits SURBs for a mailbox, in
+//! the stock of its subscriber token if it carries one (E25). Each accepted
+//! `PUT` then consumes one SURB of every stock to push the blob (`PUSH`), or
+//! a `NOTIFY{pending}` when the blob does not fit a Small reply. The blob stays
 //! stored until it is acknowledged: a lost push costs nothing but latency.
 //!
 //! Every failure is **silent**: a request with a bad signature, a replayed
@@ -25,29 +26,59 @@ use crate::store::{MailboxStore, SeenCache};
 /// replay tags cover older replays).
 pub const PUT_NONCE_WINDOW_SECS: u64 = 86_400;
 const NONCE_CACHE_ENTRIES: usize = 200_000;
-/// Subscription SURBs kept per mailbox (spec §13: a stock of ~10).
+/// Subscription SURBs kept per mailbox in its anonymous stock (spec §13:
+/// a stock of ~10).
 pub const MAX_SURBS_PER_BOX: usize = 32;
+/// Subscriber tokens per mailbox (E25: a shared mailbox, 30 members).
+pub const MAX_SUBSCRIBERS_PER_BOX: usize = 32;
+/// SURBs kept per subscriber token (E25).
+pub const MAX_SURBS_PER_SUBSCRIBER: usize = 4;
 /// Subscription SURBs kept by the node (≈ 40 MiB at most).
 pub const MAX_SURBS_TOTAL: usize = 100_000;
 /// Longest subscription; the phone renews it.
 pub const MAX_SUBSCRIBE_SECS: u64 = 86_400;
 
-/// SURB stocks deposited by SUBSCRIBE, oldest first.
+/// One SURB stock, oldest first.
+type Stock = VecDeque<(Vec<u8>, u64)>;
+
+/// SURB stocks deposited by SUBSCRIBE. Each mailbox has an anonymous stock
+/// (SUBSCRIBE without a token) and one stock per subscriber token (E25).
+/// A PUT pushes through one SURB of every stock.
 #[derive(Default)]
 struct Subscriptions {
-    by_box: HashMap<[u8; 32], VecDeque<(Vec<u8>, u64)>>,
+    by_box: HashMap<[u8; 32], HashMap<Option<[u8; 16]>, Stock>>,
     total: usize,
 }
 
 impl Subscriptions {
-    /// Add SURBs. A full mailbox stock evicts its oldest SURBs: the newest
-    /// are the likeliest to reach the phone's current link (a phone that
-    /// reconnects gets a new inbox, so its older SURBs lead nowhere). Past
-    /// the node-wide cap, the excess is dropped silently.
-    fn add(&mut self, mailbox_id: [u8; 32], surbs: Vec<Vec<u8>>, until: u64) {
-        let q = self.by_box.entry(mailbox_id).or_default();
+    /// Add SURBs to the stock of `token`. A full stock evicts its oldest
+    /// SURBs: the newest are the likeliest to reach the phone's current
+    /// link (a phone that reconnects gets a new inbox, so its older SURBs
+    /// lead nowhere). A new token beyond [`MAX_SUBSCRIBERS_PER_BOX`], or
+    /// SURBs past the node-wide cap, are dropped silently.
+    fn add(
+        &mut self,
+        mailbox_id: [u8; 32],
+        token: Option<[u8; 16]>,
+        surbs: Vec<Vec<u8>>,
+        until: u64,
+    ) {
+        let stocks = self.by_box.entry(mailbox_id).or_default();
+        let tokens = stocks.keys().filter(|k| k.is_some()).count();
+        if token.is_some() && !stocks.contains_key(&token) && tokens >= MAX_SUBSCRIBERS_PER_BOX {
+            if stocks.is_empty() {
+                self.by_box.remove(&mailbox_id);
+            }
+            return;
+        }
+        let cap = if token.is_some() {
+            MAX_SURBS_PER_SUBSCRIBER
+        } else {
+            MAX_SURBS_PER_BOX
+        };
+        let q = stocks.entry(token).or_default();
         for surb in surbs {
-            if q.len() >= MAX_SURBS_PER_BOX {
+            if q.len() >= cap {
                 q.pop_front();
                 self.total -= 1;
             }
@@ -58,13 +89,23 @@ impl Subscriptions {
             self.total += 1;
         }
         if q.is_empty() {
+            stocks.remove(&token);
+        }
+        if stocks.is_empty() {
             self.by_box.remove(&mailbox_id);
         }
     }
 
-    fn remove(&mut self, mailbox_id: &[u8; 32]) {
-        if let Some(q) = self.by_box.remove(mailbox_id) {
+    /// Drop the stock of `token` (an unsubscribe).
+    fn remove(&mut self, mailbox_id: &[u8; 32], token: Option<[u8; 16]>) {
+        let Some(stocks) = self.by_box.get_mut(mailbox_id) else {
+            return;
+        };
+        if let Some(q) = stocks.remove(&token) {
             self.total -= q.len();
+        }
+        if stocks.is_empty() {
+            self.by_box.remove(mailbox_id);
         }
     }
 
@@ -72,18 +113,24 @@ impl Subscriptions {
         self.by_box.contains_key(mailbox_id)
     }
 
-    /// Newest SURB still valid at `now`, if any (last in, first used).
-    fn take(&mut self, mailbox_id: &[u8; 32], now: u64) -> Option<Vec<u8>> {
-        let q = self.by_box.get_mut(mailbox_id)?;
-        let mut found = None;
-        while let Some((surb, until)) = q.pop_back() {
-            self.total -= 1;
-            if until > now {
-                found = Some(surb);
-                break;
+    /// The newest SURB still valid at `now` of every stock of the mailbox
+    /// (last in, first used), one per subscriber.
+    fn take_each(&mut self, mailbox_id: &[u8; 32], now: u64) -> Vec<Vec<u8>> {
+        let Some(stocks) = self.by_box.get_mut(mailbox_id) else {
+            return Vec::new();
+        };
+        let mut found = Vec::new();
+        for q in stocks.values_mut() {
+            while let Some((surb, until)) = q.pop_back() {
+                self.total -= 1;
+                if until > now {
+                    found.push(surb);
+                    break;
+                }
             }
         }
-        if q.is_empty() {
+        stocks.retain(|_, q| !q.is_empty());
+        if stocks.is_empty() {
             self.by_box.remove(mailbox_id);
         }
         found
@@ -91,17 +138,22 @@ impl Subscriptions {
 
     fn sweep(&mut self, now: u64) {
         let mut removed = 0;
-        self.by_box.retain(|_, q| {
-            let before = q.len();
-            q.retain(|(_, until)| *until > now);
-            removed += before - q.len();
-            !q.is_empty()
+        self.by_box.retain(|_, stocks| {
+            stocks.retain(|_, q| {
+                let before = q.len();
+                q.retain(|(_, until)| *until > now);
+                removed += before - q.len();
+                !q.is_empty()
+            });
+            !stocks.is_empty()
         });
         self.total -= removed;
     }
 
     fn count(&self, mailbox_id: &[u8; 32]) -> usize {
-        self.by_box.get(mailbox_id).map_or(0, VecDeque::len)
+        self.by_box
+            .get(mailbox_id)
+            .map_or(0, |stocks| stocks.values().map(VecDeque::len).sum())
     }
 }
 
@@ -162,11 +214,13 @@ impl MailboxService {
                 .insert_new(h(&[mailbox_id, &read_auth.nonce]), now)
     }
 
-    /// PUSH the new blob, or NOTIFY when it does not fit a Small reply.
+    /// PUSH the new blob to every subscriber, or NOTIFY when it does not
+    /// fit a Small reply.
     fn push(&mut self, mailbox_id: [u8; 32], stored: StoredBlob, now: u64) -> Vec<Reply> {
-        let Some(surb) = self.subs.take(&mailbox_id, now) else {
+        let surbs = self.subs.take_each(&mailbox_id, now);
+        if surbs.is_empty() {
             return Vec::new();
-        };
+        }
         let push = envelope::encode(&Message::Push {
             mailbox_id,
             blobs: vec![stored],
@@ -180,11 +234,14 @@ impl MailboxService {
                 pending: u16::try_from(pending).unwrap_or(u16::MAX),
             })
         };
-        vec![Reply {
-            surb,
-            message,
-            push: true,
-        }]
+        surbs
+            .into_iter()
+            .map(|surb| Reply {
+                surb,
+                message: message.clone(),
+                push: true,
+            })
+            .collect()
     }
 
     /// Access to the store (sweeping, counters).
@@ -219,11 +276,16 @@ impl MailboxService {
                 read_auth,
                 max,
                 surbs,
+                after,
             } => {
-                if !self.authorised_read(&mailbox_id, bound, &read_auth, now) {
+                // Fixed-length SURBs only: this keeps the signed bound
+                // unambiguous now that `after` may follow them.
+                if !surbs.iter().all(|s| s.len() == surb_len())
+                    || !self.authorised_read(&mailbox_id, bound, &read_auth, now)
+                {
                     return Vec::new();
                 }
-                self.fetch_replies(&mailbox_id, max as usize, surbs, now)
+                self.fetch_replies(&mailbox_id, max as usize, after, surbs, now)
             }
             Message::Ack {
                 mailbox_id,
@@ -240,15 +302,16 @@ impl MailboxService {
                 read_auth,
                 surbs,
                 until,
+                subscriber,
             } => {
                 if !self.authorised_read(&mailbox_id, bound, &read_auth, now) {
                     return Vec::new();
                 }
                 if until <= now {
-                    self.subs.remove(&mailbox_id);
+                    self.subs.remove(&mailbox_id, subscriber);
                 } else if surbs.iter().all(|s| s.len() == surb_len()) {
                     let until = until.min(now.saturating_add(MAX_SUBSCRIBE_SECS));
-                    self.subs.add(mailbox_id, surbs, until);
+                    self.subs.add(mailbox_id, subscriber, surbs, until);
                 }
                 Vec::new()
             }
@@ -262,6 +325,7 @@ impl MailboxService {
         &self,
         mailbox_id: &[u8; 32],
         max: usize,
+        after: Option<[u8; 16]>,
         surbs: Vec<Vec<u8>>,
         now: u64,
     ) -> Vec<Reply> {
@@ -276,7 +340,7 @@ impl MailboxService {
         };
         let mut queue = self
             .store
-            .fetch(mailbox_id, max, now)
+            .fetch(mailbox_id, max, after, now)
             .into_iter()
             .peekable();
         let mut replies = Vec::new();
@@ -329,11 +393,23 @@ mod tests {
     }
 
     fn fetch(k: &MailboxKeys, signer: &MailboxKeys, surbs: usize, nonce: u8, ts: u64) -> Message {
+        fetch_after(k, signer, surbs, nonce, ts, None)
+    }
+
+    fn fetch_after(
+        k: &MailboxKeys,
+        signer: &MailboxKeys,
+        surbs: usize,
+        nonce: u8,
+        ts: u64,
+        after: Option<[u8; 16]>,
+    ) -> Message {
         let unsigned = Message::Fetch {
             mailbox_id: k.mailbox_id(),
             read_auth: sign_read(signer, ReadOp::Fetch, b"", ts, [0; 16]),
             max: 64,
-            surbs: vec![vec![0x5C; 8]; surbs],
+            surbs: vec![vec![0x5C; surb_len()]; surbs],
+            after,
         };
         let (op, bound) = envelope::read_bound(&unsigned).unwrap();
         let Message::Fetch {
@@ -355,6 +431,7 @@ mod tests {
             read_auth,
             max,
             surbs,
+            after,
         }
     }
 
@@ -374,7 +451,7 @@ mod tests {
         assert!(s.handle(put(&k, b"ct", 1), NOW).is_empty());
         let r = s.handle(fetch(&k, &k, 1, 2, NOW), NOW);
         assert_eq!(r.len(), 1);
-        assert_eq!(r[0].surb, vec![0x5C; 8]);
+        assert_eq!(r[0].surb, vec![0x5C; surb_len()]);
         assert_eq!(blobs_of(&r[0]), (vec![b"ct".to_vec()], false));
     }
 
@@ -501,11 +578,23 @@ mod tests {
         until: u64,
         nonce: u8,
     ) -> Message {
+        subscribe_as(k, signer, surbs, until, nonce, None)
+    }
+
+    fn subscribe_as(
+        k: &MailboxKeys,
+        signer: &MailboxKeys,
+        surbs: Vec<Vec<u8>>,
+        until: u64,
+        nonce: u8,
+        subscriber: Option<[u8; 16]>,
+    ) -> Message {
         let unsigned = Message::Subscribe {
             mailbox_id: k.mailbox_id(),
             read_auth: sign_read(signer, ReadOp::Subscribe, b"", NOW, [0; 16]),
             surbs: surbs.clone(),
             until,
+            subscriber,
         };
         let (op, bound) = envelope::read_bound(&unsigned).unwrap();
         let mut read_auth = sign_read(signer, op, &bound, NOW, [nonce; 16]);
@@ -516,6 +605,7 @@ mod tests {
             read_auth,
             surbs,
             until,
+            subscriber,
         }
     }
 
@@ -656,5 +746,187 @@ mod tests {
         // Replayed PUT: not stored again, no push, SURB kept.
         assert!(s.handle(p, NOW).is_empty());
         assert_eq!(s.subscribed_surbs(&k.mailbox_id()), 1);
+    }
+
+    fn ids_of(r: &Reply) -> Vec<[u8; 16]> {
+        match envelope::decode(&r.message).unwrap() {
+            Message::FetchResponse { blobs, .. } | Message::Push { blobs, .. } => {
+                blobs.into_iter().map(|b| b.id).collect()
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn each_subscriber_token_gets_its_own_push() {
+        let mut s = MailboxService::new(&Limits::default());
+        let k = keys();
+        s.handle(
+            subscribe_as(&k, &k, surbs(2, 0x10), NOW + 600, 1, Some([1; 16])),
+            NOW,
+        );
+        s.handle(
+            subscribe_as(&k, &k, surbs(2, 0x20), NOW + 600, 2, Some([2; 16])),
+            NOW,
+        );
+        s.handle(subscribe(&k, &k, surbs(1, 0x30), NOW + 600, 3), NOW);
+        assert_eq!(s.subscribed_surbs(&k.mailbox_id()), 5);
+        let r = s.handle(put(&k, b"to the group", 4), NOW);
+        let mut used: Vec<Vec<u8>> = r.iter().map(|x| x.surb.clone()).collect();
+        used.sort();
+        // The newest SURB of each stock: both tokens and the anonymous stock.
+        assert_eq!(
+            used,
+            vec![
+                vec![0x11; surb_len()],
+                vec![0x21; surb_len()],
+                vec![0x30; surb_len()]
+            ]
+        );
+        assert!(r.iter().all(|x| x.push && x.message == r[0].message));
+        assert_eq!(s.subscribed_surbs(&k.mailbox_id()), 2);
+        // Next PUT: the anonymous stock is empty, the tokens still have one.
+        assert_eq!(s.handle(put(&k, b"again", 5), NOW).len(), 2);
+        assert!(s.handle(put(&k, b"none left", 6), NOW).is_empty());
+    }
+
+    #[test]
+    fn subscriber_stocks_are_bounded() {
+        let mut s = MailboxService::new(&Limits::default());
+        let k = keys();
+        // A token keeps its newest SURBs only.
+        s.handle(
+            subscribe_as(&k, &k, surbs(10, 0x10), NOW + 600, 1, Some([1; 16])),
+            NOW,
+        );
+        assert_eq!(
+            s.subscribed_surbs(&k.mailbox_id()),
+            MAX_SURBS_PER_SUBSCRIBER
+        );
+        let r = s.handle(put(&k, b"x", 2), NOW);
+        assert_eq!(r[0].surb, vec![0x19; surb_len()]);
+        // Tokens beyond the per-mailbox limit are ignored.
+        for t in 2..=(MAX_SUBSCRIBERS_PER_BOX as u8 + 5) {
+            s.handle(
+                subscribe_as(&k, &k, surbs(1, t), NOW + 600, t + 10, Some([t; 16])),
+                NOW,
+            );
+        }
+        let r = s.handle(put(&k, b"y", 3), NOW);
+        assert_eq!(r.len(), MAX_SUBSCRIBERS_PER_BOX);
+    }
+
+    #[test]
+    fn unsubscribe_drops_only_that_token() {
+        let mut s = MailboxService::new(&Limits::default());
+        let k = keys();
+        s.handle(
+            subscribe_as(&k, &k, surbs(2, 0x10), NOW + 600, 1, Some([1; 16])),
+            NOW,
+        );
+        s.handle(
+            subscribe_as(&k, &k, surbs(2, 0x20), NOW + 600, 2, Some([2; 16])),
+            NOW,
+        );
+        s.handle(subscribe_as(&k, &k, vec![], NOW - 1, 3, Some([1; 16])), NOW);
+        assert_eq!(s.subscribed_surbs(&k.mailbox_id()), 2);
+        let r = s.handle(put(&k, b"x", 4), NOW);
+        assert_eq!(r.len(), 1);
+        assert_eq!(r[0].surb, vec![0x21; surb_len()]);
+    }
+
+    #[test]
+    fn fetch_after_returns_only_newer_blobs() {
+        let mut s = MailboxService::new(&Limits::default());
+        let k = keys();
+        for (i, b) in [b"one", b"two", b"thr"].iter().enumerate() {
+            s.handle(put(&k, *b, i as u8 + 1), NOW);
+        }
+        let all = ids_of(&s.handle(fetch(&k, &k, 1, 10, NOW), NOW)[0]);
+        assert_eq!(all.len(), 3);
+        let r = s.handle(fetch_after(&k, &k, 1, 11, NOW, Some(all[0])), NOW);
+        assert_eq!(blobs_of(&r[0]).0, vec![b"two".to_vec(), b"thr".to_vec()]);
+        let r = s.handle(fetch_after(&k, &k, 1, 12, NOW, Some(all[2])), NOW);
+        assert_eq!(blobs_of(&r[0]), (vec![], false));
+        // An id no longer held (expired, acknowledged): from the oldest.
+        let r = s.handle(fetch_after(&k, &k, 1, 13, NOW, Some([0xEE; 16])), NOW);
+        assert_eq!(ids_of(&r[0]), all);
+    }
+
+    #[test]
+    fn signature_covers_after_and_subscriber() {
+        let mut s = MailboxService::new(&Limits::default());
+        let k = keys();
+        s.handle(put(&k, b"one", 1), NOW);
+        s.handle(put(&k, b"two", 2), NOW);
+        let first = ids_of(&s.handle(fetch(&k, &k, 1, 10, NOW), NOW)[0])[0];
+        // `after` added to a FETCH signed without it: silent.
+        let Message::Fetch {
+            mailbox_id,
+            read_auth,
+            max,
+            surbs: sb,
+            ..
+        } = fetch(&k, &k, 1, 11, NOW)
+        else {
+            unreachable!()
+        };
+        let forged = Message::Fetch {
+            mailbox_id,
+            read_auth,
+            max,
+            surbs: sb,
+            after: Some(first),
+        };
+        assert!(s.handle(forged, NOW).is_empty());
+        // A token swapped on a signed SUBSCRIBE: silent, nothing stored.
+        let Message::Subscribe {
+            mailbox_id,
+            read_auth,
+            surbs: sb,
+            until,
+            ..
+        } = subscribe_as(&k, &k, surbs(1, 0x10), NOW + 600, 12, Some([1; 16]))
+        else {
+            unreachable!()
+        };
+        let forged = Message::Subscribe {
+            mailbox_id,
+            read_auth,
+            surbs: sb,
+            until,
+            subscriber: Some([2; 16]),
+        };
+        s.handle(forged, NOW);
+        assert_eq!(s.subscribed_surbs(&k.mailbox_id()), 0);
+    }
+
+    #[test]
+    fn fetch_with_odd_surb_is_silent() {
+        let mut s = MailboxService::new(&Limits::default());
+        let k = keys();
+        s.handle(put(&k, b"one", 1), NOW);
+        let unsigned = Message::Fetch {
+            mailbox_id: k.mailbox_id(),
+            read_auth: sign_read(&k, ReadOp::Fetch, b"", NOW, [0; 16]),
+            max: 64,
+            surbs: vec![vec![0x5C; surb_len() + 16]],
+            after: None,
+        };
+        let (op, bound) = envelope::read_bound(&unsigned).unwrap();
+        let Message::Fetch {
+            mailbox_id, surbs, ..
+        } = unsigned
+        else {
+            unreachable!()
+        };
+        let msg = Message::Fetch {
+            mailbox_id,
+            read_auth: sign_read(&k, op, &bound, NOW, [9; 16]),
+            max: 64,
+            surbs,
+            after: None,
+        };
+        assert!(s.handle(msg, NOW).is_empty());
     }
 }

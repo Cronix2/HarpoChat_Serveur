@@ -279,6 +279,7 @@ pub async fn exchange(
         read_auth: sign_read(&k, ReadOp::Fetch, b"", now(), [0; 16]),
         max: 16,
         surbs: vec![surb.clone()],
+        after: None,
     };
     let (op, bound) = envelope::read_bound(&unsigned).unwrap();
     let fetch = Message::Fetch {
@@ -286,6 +287,7 @@ pub async fn exchange(
         read_auth: sign_read(&k, op, &bound, now(), random_bytes()),
         max: 16,
         surbs: vec![surb],
+        after: None,
     };
     send(&mut bob, &forward(cands, &mesh[gw_b].1, &target), &fetch).await;
     let (id, payload) = next_deliver(&mut bob, Duration::from_secs(10))

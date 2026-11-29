@@ -164,6 +164,7 @@ async fn push_arrives_under_two_seconds() {
             read_auth: sign_read(&k, ReadOp::Subscribe, b"", now(), [0; 16]),
             surbs: surbs.clone(),
             until,
+            subscriber: None,
         };
         let (op, bound) = envelope::read_bound(&unsigned).unwrap();
         let sub = Message::Subscribe {
@@ -171,6 +172,7 @@ async fn push_arrives_under_two_seconds() {
             read_auth: sign_read(&k, op, &bound, now(), random_bytes()),
             surbs,
             until,
+            subscriber: None,
         };
         send(&mut bob, &forward(&cands, &gw_b, r), &sub).await;
     }
@@ -339,6 +341,7 @@ async fn subscribe_all(
             read_auth: sign_read(k, ReadOp::Subscribe, b"", now(), [0; 16]),
             surbs: surbs.clone(),
             until,
+            subscriber: None,
         };
         let (op, bound) = envelope::read_bound(&unsigned).unwrap();
         let sub = Message::Subscribe {
@@ -346,6 +349,7 @@ async fn subscribe_all(
             read_auth: sign_read(k, op, &bound, now(), random_bytes()),
             surbs,
             until,
+            subscriber: None,
         };
         send(c, &forward(cands, gw, r), &sub).await;
     }

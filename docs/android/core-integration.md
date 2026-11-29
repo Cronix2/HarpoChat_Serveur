@@ -230,6 +230,38 @@ Le serveur ne peut pas masquer votre trafic montant : c'est à l'app de le faire
 Latence mesurée en test (5 nœuds, liens à 50 /s, téléphone à 20 /s) : **moins de 2 s** entre
 la PUT et le PUSH. Avec λ = 1 /s, comptez environ 1 s de plus.
 
+### 8.4 Boîte partagée par plusieurs clients : jetons d'abonné et relève incrémentale
+
+Pour les groupes : une boîte dont plusieurs clients ont la clé. Pour le serveur, ce n'est qu'une
+boîte ; il ne sait rien des groupes ni de leurs membres.
+
+1. **Un PUSH par abonné (écart E25).** Abonnez-vous avec
+   `buildSubscribeWithToken(keys, token, surbs, until, now)`, où `token` fait 16 octets
+   aléatoires, **stables par membre et par boîte** : tirez-le une fois et gardez-le pour la
+   génération.
+   - La réplique garde une réserve par jeton, de **4 SURB** au plus. Les plus récents sont gardés.
+   - Chaque PUT accepté consomme le SURB le plus récent **de chaque jeton** : tous les abonnés sont
+     poussés, l'auteur du message compris s'il est abonné.
+   - **32 jetons** au plus par boîte. Au-delà, un nouveau jeton est ignoré, sans réponse.
+   - `until <= now` avec un jeton ne retire que la réserve de ce jeton.
+   - Sans jeton, `buildSubscribe` garde la réserve anonyme unique de 32 SURB (§8.3) : rien ne change
+     pour les boîtes à deux. Une boîte peut avoir les deux sortes à la fois.
+   - Ce que la réplique apprend : le nombre de jetons d'une boîte, jamais qui les détient.
+2. **Relève incrémentale (écart E26).**
+   `buildFetchAfter(keys, max, afterBlobId, surbs, now)` ne renvoie que les blobs arrivés **après**
+   `afterBlobId` (l'`id` de 16 octets d'un blob déjà reçu de **cette** réplique), du plus ancien
+   au plus récent.
+   - Si la réplique ne détient plus ce blob (expiré ou acquitté), elle renvoie **tout** depuis le
+     plus ancien.
+   - Chaque réplique a ses propres `id` : gardez le dernier `id` vu **par réplique**.
+3. **Ne jamais acquitter dans une boîte partagée.** Un ACK de n'importe quel membre supprime le
+   blob pour tous. Laissez la durée de vie (7 jours) faire, et dédupliquez côté app.
+4. **Quotas** : par `mailbox_id`, donc par boîte et par jour UTC. C'est 1 000 blobs ou 50 Mo, sans
+   éviction : une fois plein, les PUT suivants sont refusés sans réponse jusqu'au jour suivant.
+5. **Signature** : le jeton et `afterBlobId` sont couverts par la signature de lecture. Les SURB
+   doivent avoir la taille normale (`create_surb`) : une FETCH avec un SURB d'une autre taille est
+   ignorée.
+
 ## 9. Chiffrement de bout en bout : Olm (vodozemac)
 
 Votre demande du design N2 (2026-11-28) est faite telle quelle. Les objets `OlmAccount` et
@@ -269,6 +301,46 @@ session.pickle(key)                              // après chaque encrypt/decryp
   `InvalidArgument` pour une clé qui ne fait pas 32 o.
 - **Poids** : environ 350 Ko par ABI dans `libcorekit.so`.
 
+## 10. Chiffrement de groupe : Megolm (vodozemac)
+
+Votre demande du design des groupes (2026-11-29) est faite. `GroupSession` et
+`InboundGroupSession` exposent Megolm v1 de vodozemac 0.11 (compatible libolm : AES-256-CBC,
+HMAC-SHA-256 tronqué à 8 o, signature Ed25519 de la session). Le code est pur, sans E/S. Le serveur
+n'en voit rien.
+
+```kotlin
+// Chaque membre a sa session d'envoi, et la pickle après chaque encrypt.
+val out = GroupSession()                          // ou GroupSession.fromPickle(bytes, key)
+val key = out.sessionKey()                        // à envoyer aux autres membres, par Olm
+val msg = out.encrypt(plaintext)                  // ByteArray ; l'index avance
+out.messageIndex(); out.sessionId()               // index du prochain message ; identifiant
+
+// Chaque membre garde une copie de réception par autre membre :
+val inb = InboundGroupSession(keyReçue)           // signature de la clé vérifiée
+val d = inb.decrypt(msg)                          // GroupDecrypted(plaintext, messageIndex)
+inb.sessionId(); inb.firstKnownIndex()
+inb.pickle(key) / InboundGroupSession.fromPickle(bytes, key)
+
+megolmMaxMessageLen(n)                            // taille au pire d'un message pour n o de clair
+```
+
+- **Taille** : `megolmMaxMessageLen(n)` = 82 + n arrondi aux 16 octets suivants (bourrage AES-CBC,
+  au moins 1 octet). Cela couvre la version, l'index (jusqu'à 6 o), le chiffré, le MAC (8 o) et la
+  signature (64 o). Exemple mesuré : 1 100 o de clair donnent au plus 1 186 o.
+- **Rejeu : à vous de le refuser.** Megolm déchiffre de nouveau un message déjà vu, avec le même
+  `messageIndex`. Refusez tout couple `(sessionId, messageIndex)` déjà traité. Le désordre est
+  accepté.
+- **Clé reçue tard** : une copie créée depuis `sessionKey()` ne lit que les messages à partir de
+  l'index courant de l'expéditeur (`firstKnownIndex`). Les plus anciens donnent `Expired`.
+- **Erreurs** :
+  - `BadSignature` : message falsifié ou d'une autre session, clé de session dont la signature est
+    fausse, ou mauvaise clé de pickle ;
+  - `Expired` : index antérieur à `firstKnownIndex` ;
+  - `Malformed` : octets illisibles ;
+  - `InvalidArgument` : clé de pickle qui ne fait pas 32 o.
+- **Signature de la liste des membres** : rien dans le noyau. Comme convenu, l'app signe avec sa
+  propre clé Ed25519 par groupe.
+
 ## 5. Ce qui arrive ensuite
 
 | Phase | Pour vous |
@@ -280,3 +352,4 @@ session.pickle(key)                              // après chaque encrypt/decryp
 | P7 | **Fait**, rien à changer côté app : les annuaires listent aussi les nœuds parrainés, avec leur chaîne de `Vouch`. `verifyDirectory` vérifie les chaînes jusqu'aux racines embarquées, les révocations et la limite de 3 parrainages par 30 jours. Le champ `sponsor` de `FfiNode` sert déjà à la diversité des chemins. |
 | P8 | **Fait**. Un point à respecter : la **clé Sphinx de chaque nœud change tous les 7 jours** (l'ancienne reste acceptée 7 jours de plus) et un descripteur expire après 24 h. Rafraîchissez l'annuaire au moins une fois par jour, et à chaque reconnexion, avant de construire routes et SURB. Un paquet construit pour une clé vieille de plus de deux semaines est jeté sans réponse. |
 | N2 (Olm) | **Fait** : voir §9. `OlmAccount` / `OlmSession` (vodozemac), à la place de `PairCipher`. |
+| Groupes | **Fait** : boîte partagée, avec `buildSubscribeWithToken` et `buildFetchAfter` (§8.4, E25, E26), et Megolm avec `GroupSession` / `InboundGroupSession` (§10). |

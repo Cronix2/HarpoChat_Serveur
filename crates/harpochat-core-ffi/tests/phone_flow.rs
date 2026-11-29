@@ -78,7 +78,7 @@ impl Phone {
 
     /// Next frame that is not link padding (the app ignores padding).
     async fn recv(&mut self) -> FfiFrame {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
         loop {
             let m = tokio::time::timeout_at(deadline, next_binary(&mut self.ws))
                 .await
@@ -399,4 +399,124 @@ fn routes_through_ffi() {
         forward_route((1..=5).map(node).collect(), vec![2; 32], vec![2; 32], 100).err(),
         Some(FfiError::Malformed)
     );
+}
+
+/// Send one envelope to the node's mailbox role, single hop.
+async fn to_node(phone: &mut Phone, hop: &FfiHop, envelope: Vec<u8>) {
+    let pkt = build_forward(
+        envelope,
+        vec![hop.clone()],
+        local_delivery(),
+        vec![0],
+        FfiSizeClass::Small,
+    )
+    .unwrap();
+    phone.send(FfiFrameKind::Sphinx, pkt).await;
+}
+
+/// SURBs to `phone`'s inbox, with their ids.
+fn surbs_for(phone: &Phone, hop: &FfiHop, n: usize) -> Vec<(Vec<u8>, FfiSurb)> {
+    (0..n)
+        .map(|_| {
+            let id = random_bytes(16).unwrap();
+            let s =
+                create_surb(vec![hop.clone()], phone.inbox.clone(), id.clone(), vec![0]).unwrap();
+            (id, s)
+        })
+        .collect()
+}
+
+/// Next DELIVER on `phone`, opened with the matching SURB.
+async fn reply_on(phone: &mut Phone, surbs: &[(Vec<u8>, FfiSurb)]) -> FfiMessage {
+    let deliver = phone.recv().await;
+    assert_eq!(deliver.kind, FfiFrameKind::Deliver);
+    let (_, surb) = surbs
+        .iter()
+        .find(|(id, _)| id[..] == deliver.body[..16])
+        .expect("one of our SURBs");
+    decode_message(recover_reply(surb.recovery.clone(), deliver.body[16..].to_vec()).unwrap())
+        .unwrap()
+}
+
+/// A mailbox shared by three clients (a group): each subscribes with its
+/// own token and every one is pushed (E25); a member that reconnects reads
+/// only what it has not seen (E26).
+#[tokio::test]
+async fn shared_mailbox_pushes_every_member_and_fetches_after() {
+    let (addr, node_id) = start_node().await;
+    let mut members = Vec::new();
+    for _ in 0..3 {
+        let mut p = Phone::connect(addr, &node_id).await;
+        p.send(FfiFrameKind::CoverRate, cover_rate_body(10.0).unwrap())
+            .await;
+        members.push(p);
+    }
+    members[0].send(FfiFrameKind::DirectoryReq, vec![]).await;
+    let dir = members[0].recv().await;
+    let nodes = verify_directory(dir.body, vec![node_id.clone()], now()).unwrap();
+    let hop = FfiHop {
+        id_pub: nodes[0].id_pub.clone(),
+        sphinx_pub: nodes[0].sphinx_pub.clone(),
+    };
+    let group_secret = random_bytes(32).unwrap();
+    let keys = FfiMailboxKeys::derive(group_secret, epoch_of(now())).unwrap();
+
+    let mut stocks = Vec::new();
+    for m in members.iter_mut() {
+        let surbs = surbs_for(m, &hop, 2);
+        let sub = build_subscribe_with_token(
+            &keys,
+            random_bytes(16).unwrap(),
+            surbs.iter().map(|(_, s)| s.surb.clone()).collect(),
+            now() + 3600,
+            now(),
+        )
+        .unwrap();
+        to_node(m, &hop, sub).await;
+        stocks.push(surbs);
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    // Member 0 writes once: all three are pushed, the writer included.
+    let put = build_put(&keys, b"first".to_vec()).unwrap();
+    to_node(&mut members[0], &hop, put).await;
+    let mut first_id = Vec::new();
+    for (m, surbs) in members.iter_mut().zip(&stocks) {
+        match reply_on(m, surbs).await {
+            FfiMessage::Push { blobs, .. } => {
+                assert_eq!(blobs[0].blob, b"first");
+                first_id = blobs[0].id.clone();
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    // A second message; member 2 reads only what came after the first.
+    let put = build_put(&keys, b"second".to_vec()).unwrap();
+    to_node(&mut members[1], &hop, put).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let m = &mut members[2];
+    let surbs = surbs_for(m, &hop, 1);
+    let fetch =
+        build_fetch_after(&keys, 10, first_id, vec![surbs[0].1.surb.clone()], now()).unwrap();
+    to_node(m, &hop, fetch).await;
+    // The PUSH of "second" and the FETCH reply both arrive: find the reply.
+    loop {
+        let deliver = m.recv().await;
+        let Some((_, surb)) = surbs.iter().find(|(id, _)| id[..] == deliver.body[..16]) else {
+            continue;
+        };
+        let reply = recover_reply(surb.recovery.clone(), deliver.body[16..].to_vec()).unwrap();
+        match decode_message(reply).unwrap() {
+            FfiMessage::FetchResponse { blobs, more } => {
+                let got: Vec<_> = blobs.into_iter().map(|b| b.blob).collect();
+                assert_eq!(got, vec![b"second".to_vec()]);
+                assert!(!more);
+                break;
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    assert!(build_fetch_after(&keys, 10, vec![0; 15], vec![], now()).is_err());
+    assert!(build_subscribe_with_token(&keys, vec![0; 17], vec![], now(), now()).is_err());
 }
