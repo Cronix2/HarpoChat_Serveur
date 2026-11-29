@@ -190,6 +190,12 @@ Le serveur ne peut pas masquer votre trafic montant : c'est à l'app de le faire
    - **Loop** : `phoneLoopRoute(nodes, gw, 100)` puis
      `buildLoopPacket(route.hops, inbox, loopId, route.delaysMs)`, avec `loopId` = 16 octets
      aléatoires. Il revient en trame `Deliver` dont les 16 premiers octets valent `loopId`.
+   - **App verrouillée : uniquement des drops.** Tout ce qui descend vers le téléphone partage la
+     file FIFO du lien descendant (§8.1). À 0,1/s, des retours de loops suffisent à la remplir :
+     un PUSH attendait alors 20 à 30 s derrière eux (latence moyenne 1/(λ − flux descendant)).
+     Sans loops, le PUSH ne fait la queue que derrière les autres PUSH : mesuré à 1 à 2 s le plus
+     souvent, 10 s au pire. Les loops reprennent à l'ouverture de l'app. Le flux observable ne
+     change pas : la gateway envoie du padding à la place des retours.
 3. **Pertes :** un loop non revenu après Σ`delaysMs` + 10 s est perdu. Comptez-le contre chaque
    nœud de sa route (hors gateway). Un nœud qui perd plus de 75 % de vos loops, sur au moins
    10 essais, est évité dans vos routes. Les nœuds font la même chose de leur côté. Ne publiez
