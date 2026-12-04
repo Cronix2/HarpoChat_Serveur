@@ -308,6 +308,31 @@ pub fn recover_reply(recovery: &SurbRecovery, payload: &[u8]) -> Result<Vec<u8>>
         .map_err(|_| CoreError::Sphinx)
 }
 
+/// Largest blob a PUT can carry in one packet of this class (1 400 bytes
+/// for `Small`, 32 120 for `Large`).
+pub fn max_put_blob_len(class: SizeClass) -> usize {
+    let keys = MailboxKeys::derive(&[0; 32], 0);
+    let fits = |n: usize| {
+        let blob = vec![0; n];
+        let msg = Message::Put {
+            mailbox_id: keys.mailbox_id(),
+            write_auth: crate::mailbox::sign_put(&keys, &blob, [0; 16]),
+            blob,
+        };
+        envelope::encode(&msg).len() <= max_message_len(class)
+    };
+    let (mut lo, mut hi) = (0, max_message_len(class));
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        if fits(mid) {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    lo
+}
+
 /// Largest number of SURBs a SUBSCRIBE can carry in one packet of this class.
 /// When a client needs more, it sends several SUBSCRIBE packets.
 pub fn max_surbs_per_subscribe(class: SizeClass) -> usize {
@@ -323,4 +348,26 @@ pub fn max_surbs_per_subscribe(class: SizeClass) -> usize {
         envelope::encode(&msg).len() <= max_message_len(class)
     };
     (0..=MAX_SURBS).take_while(|n| fits(*n)).last().unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn put_blob_and_subscribe_limits() {
+        assert_eq!(max_put_blob_len(SizeClass::Small), 1400);
+        assert_eq!(max_put_blob_len(SizeClass::Large), 32_120);
+        assert_eq!(max_surbs_per_subscribe(SizeClass::Small), 3);
+        // A subscriber token (E25) still leaves room for 3 SURBs.
+        let keys = MailboxKeys::derive(&[0; 32], 0);
+        let msg = Message::Subscribe {
+            mailbox_id: keys.mailbox_id(),
+            read_auth: sign_read(&keys, ReadOp::Subscribe, b"", u64::MAX, [0; 16]),
+            surbs: vec![vec![0; surb_len()]; 3],
+            until: u64::MAX,
+            subscriber: Some([0; 16]),
+        };
+        assert!(envelope::encode(&msg).len() <= max_message_len(SizeClass::Small));
+    }
 }

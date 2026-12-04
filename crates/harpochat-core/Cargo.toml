@@ -25,6 +25,7 @@ getrandom = { workspace = true }
 thiserror = { workspace = true }
 subtle = { workspace = true }
 snow = { workspace = true }
+aes-gcm = { workspace = true }
 
 [dev-dependencies]
 serde_json = { workspace = true }

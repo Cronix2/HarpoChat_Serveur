@@ -341,6 +341,71 @@ megolmMaxMessageLen(n)                            // taille au pire d'un message
 - **Signature de la liste des membres** : rien dans le noyau. Comme convenu, l'app signe avec sa
   propre clé Ed25519 par groupe.
 
+## 11. Pièces jointes : morceaux LARGE dans une boîte éphémère
+
+Décision du porteur du projet (2026-12-04), option (b) : la fuite de volume est assumée, mais
+atténuée. Un observateur voit qu'un téléphone envoie ou reçoit des paquets `Large`, et le
+**palier** du média. Il ne voit ni la taille exacte, ni le destinataire, ni le contenu.
+
+### 11.1 Format (noyau)
+
+```kotlin
+val bucket = attachmentBucketFor(bytes.size.toULong())  // K256, M1, M4, ou null au-delà de 4 Mio
+val sealed = attachmentSeal(bytes, bucket!!)            // SealedAttachment(key, chunks)
+attachmentChunkCount(len, bucket)                       // 9, 33 ou 132 ; TooLarge si len dépasse
+attachmentChunkIndex(chunk)                             // index lu dans l'en-tête, sans clé
+attachmentOpen(key, chunks)                             // ordre quelconque ; tous les morceaux
+attachmentSizes()                                       // tailles ci-dessous
+```
+
+| | Valeur |
+|---|---|
+| Paliers (`attachmentBucketCapacity`) | 256 Kio (262 144 o), 1 Mio, 4 Mio. C'est aussi le plafond |
+| Morceaux par palier | **9**, **33**, **132** : toujours le même nombre, quelle que soit la taille réelle |
+| Clair par morceau (`chunkPlaintext`) | 32 000 o |
+| Taille de chaque morceau (`chunkBlob`) | **32 020 o** : en-tête de 4 o (version, palier, index), chiffré, étiquette GCM de 16 o |
+| Blob max d'une PUT `Large` (`largePutBlobMax`) | 32 120 o (1 400 o en `Small`) |
+
+- Le média est bourré au palier : longueur sur 4 o, données, puis des zéros. Chaque morceau est
+  chiffré en AES-256-GCM avec une **clé neuve par média**. Le nonce vaut l'index du morceau ; les
+  données associées lient le palier, l'index et le nombre total de morceaux.
+- `attachmentOpen` refuse :
+  - un morceau manquant, en double ou d'un autre palier : `Malformed` ;
+  - un morceau modifié ou déplacé, ou une mauvaise clé : `BadSignature`.
+- Vecteurs de test : `test-vectors/attachment-v1.json`, dans l'archive. Il contient l'empreinte
+  SHA-256 de chaque morceau, et deux morceaux complets pour le cas de 1 000 o.
+
+### 11.2 Transport
+
+1. **Boîte éphémère** : `FfiMailboxKeys.derive(secret, epoch)`, avec `secret` = 32 o aléatoires
+   par pièce jointe et `epoch` = époque du dépôt. Le message E2EE porte `secret`, `epoch`, la clé
+   du média, le palier, et le type et le nom si besoin. Pour un groupe : un seul dépôt.
+2. **Envoi** : une `buildPut(keys, chunk)` par morceau et par réplique, construite avec
+   `buildForward(..., FfiSizeClass.LARGE)` et envoyée dans une trame `Large`
+   (`encodeFrame(SPHINX, pkt, LARGE)`).
+   - La gateway et les nœuds acceptent les paquets `Large` mêlés au flux `Small`. Il n'y a **aucun
+     réglage** à faire côté gateway pour votre flux `Large` séparé : le débit montant est entièrement
+     à vous.
+   - La limite d'une gateway porte sur le nombre de trames, pas sur leur taille : 50 trames/s en
+     moyenne, 200 en rafale.
+3. **Réception (E27)** : `buildFetch` ou `buildFetchAfter` avec jusqu'à 16 SURB, dans un paquet
+   `Large` dès qu'il y a plus de 3 SURB (`sizes(LARGE).maxSurbsPerSubscribe` donne la limite).
+   - Chaque blob trop grand pour une réponse `Small` revient **seul** dans une réponse `Large`, une
+     par SURB. Les petits blobs restent groupés en `Small`.
+   - Les SURB n'ont pas de classe : rien ne change dans `createSurb`.
+   - `more = true` : relancez avec `buildFetchAfter` à partir du dernier `id` reçu de **cette**
+     réplique.
+4. **Débit de réception** : la gateway vous envoie chaque morceau dans un créneau de votre
+   `CoverRate`. Pour télécharger 132 morceaux vite, montez `CoverRate` (jusqu'à 10/s) pendant le
+   téléchargement, puis revenez au réglage normal.
+5. **Pas d'ACK, pas de PUSH** : les morceaux expirent avec la durée de vie du nœud (7 jours).
+   Plusieurs destinataires peuvent les relire.
+6. **Quotas** :
+   - 1 000 blobs ou 50 Mo par boîte et par jour, donc largement de quoi loger un média de 4 Mio ;
+   - la RAM d'un nœud est bornée (128 Mio sur harpo2 et harpo3) : un PUT refusé ne reçoit aucune
+     réponse. Vérifiez par un `FETCH` que tous les morceaux sont bien là avant d'envoyer le message
+     qui porte la clé.
+
 ## 5. Ce qui arrive ensuite
 
 | Phase | Pour vous |
@@ -352,4 +417,5 @@ megolmMaxMessageLen(n)                            // taille au pire d'un message
 | P7 | **Fait**, rien à changer côté app : les annuaires listent aussi les nœuds parrainés, avec leur chaîne de `Vouch`. `verifyDirectory` vérifie les chaînes jusqu'aux racines embarquées, les révocations et la limite de 3 parrainages par 30 jours. Le champ `sponsor` de `FfiNode` sert déjà à la diversité des chemins. |
 | P8 | **Fait**. Un point à respecter : la **clé Sphinx de chaque nœud change tous les 7 jours** (l'ancienne reste acceptée 7 jours de plus) et un descripteur expire après 24 h. Rafraîchissez l'annuaire au moins une fois par jour, et à chaque reconnexion, avant de construire routes et SURB. Un paquet construit pour une clé vieille de plus de deux semaines est jeté sans réponse. |
 | N2 (Olm) | **Fait** : voir §9. `OlmAccount` / `OlmSession` (vodozemac), à la place de `PairCipher`. |
+| Pièces jointes | **Fait** : `attachmentSeal` / `attachmentOpen` et réponses FETCH en `Large` (§11, E27). |
 | Groupes | **Fait** : boîte partagée, avec `buildSubscribeWithToken` et `buildFetchAfter` (§8.4, E25, E26), et Megolm avec `GroupSession` / `InboundGroupSession` (§10). |

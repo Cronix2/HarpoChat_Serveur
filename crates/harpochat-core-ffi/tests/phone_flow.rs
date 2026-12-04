@@ -71,7 +71,11 @@ impl Phone {
     }
 
     async fn send(&mut self, kind: FfiFrameKind, body: Vec<u8>) {
-        let frame = encode_frame(kind, body, FfiSizeClass::Small).unwrap();
+        self.send_class(kind, body, FfiSizeClass::Small).await;
+    }
+
+    async fn send_class(&mut self, kind: FfiFrameKind, body: Vec<u8>, class: FfiSizeClass) {
+        let frame = encode_frame(kind, body, class).unwrap();
         let ct = self.transport.encrypt(frame).unwrap();
         self.ws.send(Ws::Binary(ct.into())).await.unwrap();
     }
@@ -519,4 +523,97 @@ async fn shared_mailbox_pushes_every_member_and_fetches_after() {
     }
     assert!(build_fetch_after(&keys, 10, vec![0; 15], vec![], now()).is_err());
     assert!(build_subscribe_with_token(&keys, vec![0; 17], vec![], now(), now()).is_err());
+}
+
+/// A photo through a node, as the app will send it: sealed by the core
+/// into fixed chunks, one `Large` PUT each into a mailbox of its own, then
+/// read back by a recipient with one FETCH: each chunk returns alone in a
+/// `Large` reply (E27), and the photo opens.
+#[tokio::test]
+async fn attachment_round_trip_in_large_packets() {
+    let (addr, node_id) = start_node().await;
+    let mut alice = Phone::connect(addr, &node_id).await;
+    alice.send(FfiFrameKind::DirectoryReq, vec![]).await;
+    let dir = alice.recv().await;
+    let nodes = verify_directory(dir.body, vec![node_id.clone()], now()).unwrap();
+    let hop = FfiHop {
+        id_pub: nodes[0].id_pub.clone(),
+        sphinx_pub: nodes[0].sphinx_pub.clone(),
+    };
+    let photo: Vec<u8> = (0..200_000u32).map(|i| (i % 253) as u8).collect();
+    let bucket = attachment_bucket_for(photo.len() as u64).unwrap();
+    assert_eq!(bucket, AttachmentBucket::K256);
+    let sealed = attachment_seal(photo.clone(), bucket).unwrap();
+    let n = attachment_chunk_count(photo.len() as u64, bucket).unwrap() as usize;
+    assert_eq!(sealed.chunks.len(), n);
+    let sizes = attachment_sizes();
+    assert!(sizes.chunk_blob <= sizes.large_put_blob_max);
+
+    // One mailbox per attachment: a random secret, the upload's epoch.
+    let secret = random_bytes(32).unwrap();
+    let epoch = epoch_of(now());
+    let keys = FfiMailboxKeys::derive(secret.clone(), epoch).unwrap();
+    for chunk in &sealed.chunks {
+        let put = build_put(&keys, chunk.clone()).unwrap();
+        let pkt = build_forward(
+            put,
+            vec![hop.clone()],
+            local_delivery(),
+            vec![0],
+            FfiSizeClass::Large,
+        )
+        .unwrap();
+        alice
+            .send_class(FfiFrameKind::Sphinx, pkt, FfiSizeClass::Large)
+            .await;
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    // The recipient got (secret, epoch, key) in an E2EE message.
+    let mut bob = Phone::connect(addr, &node_id).await;
+    bob.send(FfiFrameKind::CoverRate, cover_rate_body(10.0).unwrap())
+        .await;
+    let keys = FfiMailboxKeys::derive(secret, epoch).unwrap();
+    let surbs = surbs_for(&bob, &hop, n);
+    let fetch = build_fetch(
+        &keys,
+        n as u16,
+        surbs.iter().map(|(_, s)| s.surb.clone()).collect(),
+        now(),
+    )
+    .unwrap();
+    let pkt = build_forward(
+        fetch,
+        vec![hop.clone()],
+        local_delivery(),
+        vec![0],
+        FfiSizeClass::Large,
+    )
+    .unwrap();
+    bob.send_class(FfiFrameKind::Sphinx, pkt, FfiSizeClass::Large)
+        .await;
+    let mut chunks = Vec::new();
+    while chunks.len() < n {
+        match reply_on(&mut bob, &surbs).await {
+            FfiMessage::FetchResponse { blobs, .. } => {
+                assert_eq!(blobs.len(), 1, "one chunk per Large reply");
+                chunks.push(blobs[0].blob.clone());
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    chunks.reverse();
+    assert_eq!(
+        attachment_chunk_index(chunks[0].clone()).unwrap(),
+        n as u32 - 1
+    );
+    assert_eq!(
+        attachment_open(sealed.key.clone(), chunks.clone()).unwrap(),
+        photo
+    );
+    chunks.pop();
+    assert_eq!(
+        attachment_open(sealed.key, chunks).err(),
+        Some(FfiError::Malformed)
+    );
 }

@@ -177,7 +177,7 @@ jobs:
           cargo run --locked -p harpochat-core-ffi --features cli --bin uniffi-bindgen -- \
             generate --library target/debug/libcorekit.so \
             --language kotlin --no-format --out-dir dist/kotlin
-          mkdir -p dist/test-vectors && cp crates/harpochat-core/test-vectors/v1.json dist/test-vectors/
+          mkdir -p dist/test-vectors && cp crates/harpochat-core/test-vectors/*.json dist/test-vectors/
           (cd dist && zip -qr ../harpochat-core-android.zip .)
       - uses: actions/upload-artifact@v4
         with:
