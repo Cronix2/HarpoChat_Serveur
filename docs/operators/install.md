@@ -54,6 +54,10 @@ scripts/verify-release.sh v0.2.0
 La CI recompile deux fois à chaque modification, depuis deux répertoires différents, et exige le même
 SHA-256 (workflow *Reproducible build*).
 
+**Mises à jour.** Sous Linux, un minuteur systemd peut installer seul chaque nouvelle release
+signée, puis redémarrer les nœuds un par un : voir
+[`services.md`, Mise à jour automatique](services.md#mise-à-jour-automatique).
+
 ## 2. Initialiser
 
 Le répertoire de données se choisit avec `--dir`. À défaut, c'est `$HARPOCHAT_HOME`, et sinon

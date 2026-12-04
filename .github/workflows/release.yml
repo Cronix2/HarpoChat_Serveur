@@ -6,7 +6,7 @@ name: Release
 #   workflow: the version of Cargo.toml if it has no release yet, otherwise
 #   the last release + 1 on the patch number (raise the version in
 #   Cargo.toml to move to a new minor or major); documentation-only merges
-#   publish nothing;
+#   publish nothing, nor do changes to packaging/ (installed separately);
 # - "Run workflow" button   → a numbered release vX.Y.Z (the version typed,
 #   or the one in Cargo.toml);
 # - a pushed tag v*         → that numbered release (optional).
@@ -23,6 +23,7 @@ on:
     paths-ignore:
       - "docs/**"
       - "**.md"
+      - "packaging/**"
   workflow_dispatch:
     inputs:
       version:
