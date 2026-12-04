@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: Apache-2.0
+# Looks for a new release 5 min after boot, then every 15 min.
+
+[Unit]
+Description=HarpoChat node update check
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=15min
+RandomizedDelaySec=2min
+
+[Install]
+WantedBy=timers.target

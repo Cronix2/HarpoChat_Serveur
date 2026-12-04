@@ -1,0 +1,28 @@
+# SPDX-License-Identifier: Apache-2.0
+# Automatic node update: installs the latest signed release (see harpochat-update.sh).
+# Started by harpochat-update.timer. Install: docs/operators/services.md
+
+[Unit]
+Description=HarpoChat node update (latest signed release)
+Documentation=https://github.com/Cronix2/HarpoChat_Serveur/blob/main/docs/operators/services.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=-/etc/default/harpochat-update
+ExecStart=/usr/local/sbin/harpochat-update
+StateDirectory=harpochat-update
+StateDirectoryMode=0700
+# cosign keeps the Sigstore trust root under $HOME.
+Environment=HOME=/var/lib/harpochat-update
+# Root, to replace the binary and restart the nodes; nothing else writable.
+ProtectSystem=strict
+ReadWritePaths=/usr/local/bin
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+NoNewPrivileges=yes
