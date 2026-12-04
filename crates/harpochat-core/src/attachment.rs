@@ -130,7 +130,7 @@ pub fn seal_with_key(key: &[u8; 32], plaintext: &[u8], bucket: Bucket) -> Result
         .map(|(part, i)| {
             let ct = cipher
                 .encrypt(
-                    Nonce::from_slice(&nonce(i)),
+                    &Nonce::from(nonce(i)),
                     Payload {
                         msg: part,
                         aad: &aad(bucket, i, total),
@@ -190,7 +190,7 @@ pub fn open(key: &[u8; 32], chunks: &[Vec<u8>]) -> Result<Vec<u8>> {
         let part = Zeroizing::new(
             cipher
                 .decrypt(
-                    Nonce::from_slice(&nonce(i)),
+                    &Nonce::from(nonce(i)),
                     Payload {
                         msg: ct,
                         aad: &aad(bucket, i, total),
