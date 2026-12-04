@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use harpochat_core::descriptor::node_address;
 use harpochat_core::envelope;
-use harpochat_core::link::{FrameKind, LinkFrame, SizeClass};
+use harpochat_core::link::{FrameKind, LinkFrame};
 use harpochat_core::sphinx::{self, Processed, LOCAL_DELIVERY};
 use tokio::sync::mpsc;
 
@@ -259,7 +259,7 @@ impl Router {
             if r.push {
                 self.counters.pushes.fetch_add(1, Ordering::Relaxed);
             }
-            match sphinx::use_surb(&r.surb, &r.message, SizeClass::Small) {
+            match sphinx::use_surb(&r.surb, &r.message, r.class) {
                 Ok((packet, first)) => self.forward(first, packet),
                 Err(_) => self.drop_packet(),
             }
@@ -273,6 +273,7 @@ mod tests {
     use crate::config::Limits;
     use harpochat_core::envelope::Message;
     use harpochat_core::keys::SigningKey;
+    use harpochat_core::link::SizeClass;
     use harpochat_core::mailbox::{epoch_of, sign_put, sign_read, MailboxKeys, ReadOp};
     use harpochat_core::sphinx::{build_forward, create_surb, recover_reply, Hop, SurbRecovery};
 

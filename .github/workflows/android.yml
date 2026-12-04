@@ -6,7 +6,7 @@ name: Android core
 #   harpochat-core-android.zip
 #     jniLibs/{arm64-v8a,armeabi-v7a,x86_64}/libcorekit.so
 #     kotlin/org/corekit/corekit.kt
-#     test-vectors/v1.json
+#     test-vectors/v1.json, test-vectors/attachment-v1.json
 
 on:
   pull_request:
@@ -59,7 +59,7 @@ jobs:
           cargo run --locked -p harpochat-core-ffi --features cli --bin uniffi-bindgen -- \
             generate --library target/debug/libcorekit.so \
             --language kotlin --no-format --out-dir dist/kotlin
-          mkdir -p dist/test-vectors && cp crates/harpochat-core/test-vectors/v1.json dist/test-vectors/
+          mkdir -p dist/test-vectors && cp crates/harpochat-core/test-vectors/*.json dist/test-vectors/
           (cd dist && zip -r ../harpochat-core-android.zip .)
       - uses: actions/upload-artifact@v4
         with:

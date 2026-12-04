@@ -18,6 +18,7 @@ jniLibs/armeabi-v7a/libcorekit.so
 jniLibs/x86_64/libcorekit.so
 kotlin/org/corekit/corekit.kt                        bindings générés (uniffi 0.33), package org.corekit
 test-vectors/v1.json                                 vecteurs à rejouer dans vos tests
+test-vectors/attachment-v1.json                      vecteurs du format des pièces jointes (core-integration.md §11)
 ```
 
 Les `.so` sont compilés pour l'API 28 (`--platform 28`) : les bindings en mode Android utilisent

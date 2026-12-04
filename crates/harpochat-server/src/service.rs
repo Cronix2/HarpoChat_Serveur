@@ -166,6 +166,9 @@ pub struct Reply {
     pub message: Vec<u8>,
     /// Sent through a subscription (PUSH or NOTIFY), not a FETCH.
     pub push: bool,
+    /// Packet class of the reply: `Large` for a blob that does not fit a
+    /// `Small` FETCH reply (E27), `Small` otherwise.
+    pub class: SizeClass,
 }
 
 /// The mailbox role of a node.
@@ -240,6 +243,7 @@ impl MailboxService {
                 surb,
                 message: message.clone(),
                 push: true,
+                class: SizeClass::Small,
             })
             .collect()
     }
@@ -329,14 +333,13 @@ impl MailboxService {
         surbs: Vec<Vec<u8>>,
         now: u64,
     ) -> Vec<Reply> {
-        let limit = max_message_len(SizeClass::Small);
-        let fits = |blobs: &[StoredBlob]| {
+        let fits = |blobs: &[StoredBlob], class: SizeClass| {
             envelope::encode(&Message::FetchResponse {
                 blobs: blobs.to_vec(),
                 more: true,
             })
             .len()
-                <= limit
+                <= max_message_len(class)
         };
         let mut queue = self
             .store
@@ -346,14 +349,25 @@ impl MailboxService {
         let mut replies = Vec::new();
         for surb in surbs {
             let mut batch: Vec<StoredBlob> = Vec::new();
+            let mut class = SizeClass::Small;
             while let Some(next) = queue.peek() {
-                if !fits(std::slice::from_ref(next)) {
-                    // Too large for a Small reply: left for a Large-class fetch (P6).
-                    queue.next();
-                    continue;
+                if !fits(std::slice::from_ref(next), SizeClass::Small) {
+                    // E27: a blob too large for a Small reply goes alone in
+                    // a Large one, through the next SURB if this one
+                    // already carries Small blobs.
+                    if batch.is_empty() {
+                        let big = queue.next().expect("peeked");
+                        if fits(std::slice::from_ref(&big), SizeClass::Large) {
+                            batch.push(big);
+                            class = SizeClass::Large;
+                        } else {
+                            continue;
+                        }
+                    }
+                    break;
                 }
                 batch.push(next.clone());
-                if !fits(&batch) {
+                if !fits(&batch, SizeClass::Small) {
                     batch.pop();
                     break;
                 }
@@ -364,6 +378,7 @@ impl MailboxService {
                 surb,
                 message: envelope::encode(&Message::FetchResponse { blobs: batch, more }),
                 push: false,
+                class,
             });
             if !more {
                 break;
@@ -928,5 +943,40 @@ mod tests {
             after: None,
         };
         assert!(s.handle(msg, NOW).is_empty());
+    }
+
+    #[test]
+    fn large_blobs_come_back_alone_in_large_replies() {
+        let mut s = MailboxService::new(&Limits::default());
+        let k = keys();
+        let big = |b: u8| vec![b; 32_000];
+        let blobs = [b"a".to_vec(), big(1), b"b".to_vec(), b"c".to_vec(), big(2)];
+        for (i, b) in blobs.iter().enumerate() {
+            s.handle(put(&k, b, i as u8 + 1), NOW);
+        }
+        let r = s.handle(fetch(&k, &k, 6, 10, NOW), NOW);
+        let got: Vec<(SizeClass, Vec<Vec<u8>>, bool)> = r
+            .iter()
+            .map(|x| {
+                let (b, more) = blobs_of(x);
+                (x.class, b, more)
+            })
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (SizeClass::Small, vec![b"a".to_vec()], true),
+                (SizeClass::Large, vec![big(1)], true),
+                (SizeClass::Small, vec![b"b".to_vec(), b"c".to_vec()], true),
+                (SizeClass::Large, vec![big(2)], false),
+            ]
+        );
+        assert!(r
+            .iter()
+            .all(|x| x.message.len() <= max_message_len(x.class)));
+        // Out of SURBs: `more` tells the client to fetch on.
+        let r = s.handle(fetch(&k, &k, 1, 11, NOW), NOW);
+        assert_eq!((r.len(), r[0].class), (1, SizeClass::Small));
+        assert!(blobs_of(&r[0]).1);
     }
 }

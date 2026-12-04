@@ -26,8 +26,14 @@ use harpochat_core::{cbor, sphinx, CoreError};
 
 uniffi::setup_scaffolding!();
 
+pub mod attachment;
 pub mod megolm;
 pub mod olm;
+pub use attachment::{
+    attachment_bucket_capacity, attachment_bucket_for, attachment_chunk_count,
+    attachment_chunk_index, attachment_open, attachment_seal, attachment_sizes, AttachmentBucket,
+    AttachmentSizes, SealedAttachment,
+};
 pub use megolm::{megolm_max_message_len, GroupDecrypted, GroupSession, InboundGroupSession};
 pub use olm::{OlmAccount, OlmEncrypted, OlmInbound, OlmSession};
 
