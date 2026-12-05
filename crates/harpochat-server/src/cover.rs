@@ -8,7 +8,9 @@
 //!   carrying real frames (below λ) emit the same number of frames at the
 //!   same instants. Above λ a backlog builds up; once it reaches `burst` it
 //!   is drained at once to bound latency — an overloaded link does reveal
-//!   its overload (documented for operators).
+//!   its overload (documented for operators). A rate change applies at
+//!   once: the pending slot is drawn again at the new rate, which keeps the
+//!   slots a Poisson process (the wait is memoryless).
 //! - [`LoopTracker`]: the node's own loops (sent → returned or lost) and a
 //!   local, decaying loss score per neighbour. Nothing is published.
 
@@ -24,6 +26,7 @@ use harpochat_core::link::{FrameKind, LinkFrame, SizeClass};
 use harpochat_core::path::{self, Candidate};
 use harpochat_core::sphinx::{self, LOCAL_DELIVERY};
 use tokio::sync::mpsc::{self, error::TryRecvError};
+use tokio::sync::Notify;
 
 use crate::membership::Membership;
 use crate::node::Node;
@@ -34,22 +37,35 @@ const MAX_SLOT: Duration = Duration::from_secs(3600);
 
 /// A link rate in millihertz, changeable while the link runs.
 #[derive(Debug, Default)]
-pub struct Rate(AtomicU32);
+pub struct Rate {
+    mhz: AtomicU32,
+    /// Wakes a shaper waiting on a slot drawn at the former rate.
+    changed: Notify,
+}
 
 impl Rate {
     /// Rate of `hz` frames per second.
     pub fn new(hz: f64) -> Self {
-        Self(AtomicU32::new(hz_to_mhz(hz)))
+        Self {
+            mhz: AtomicU32::new(hz_to_mhz(hz)),
+            changed: Notify::new(),
+        }
     }
 
-    /// Change the rate (takes effect from the next slot).
+    /// Change the rate. It applies at once: a shaper waiting on a slot
+    /// drawn at the former rate draws it again at this one. Otherwise a
+    /// phone leaving a rate of 0.1/s (locked) would wait 10 s on average,
+    /// and much longer at times, before its new rate starts.
     pub fn set_hz(&self, hz: f64) {
-        self.0.store(hz_to_mhz(hz), Ordering::Relaxed);
+        let mhz = hz_to_mhz(hz);
+        if self.mhz.swap(mhz, Ordering::Relaxed) != mhz {
+            self.changed.notify_waiters();
+        }
     }
 
     /// Current rate in frames per second.
     pub fn hz(&self) -> f64 {
-        f64::from(self.0.load(Ordering::Relaxed)) / 1000.0
+        f64::from(self.mhz.load(Ordering::Relaxed)) / 1000.0
     }
 }
 
@@ -108,20 +124,29 @@ impl<U: FnMut() -> f64> Shaper<U> {
     /// are padding). `None` once the queue is closed and empty. With a rate
     /// of 0, returns each item as soon as it is queued (no cover).
     pub async fn next<T>(&mut self, rx: &mut mpsc::Receiver<T>) -> Option<Vec<Option<T>>> {
-        let hz = self.rate.hz();
-        if hz <= 0.0 {
-            return rx.recv().await.map(|t| vec![Some(t)]);
+        loop {
+            let hz = self.rate.hz();
+            if hz <= 0.0 {
+                return rx.recv().await.map(|t| vec![Some(t)]);
+            }
+            let now = tokio::time::Instant::now();
+            // After a stall (or a rate change from a very slow rate) restart
+            // from now rather than emitting a burst of overdue slots.
+            let base = match self.last {
+                Some(t) if now.duration_since(t) < Duration::from_secs(1) => t,
+                _ => now,
+            };
+            let slot = base + slot_wait(hz, (self.uniform)());
+            self.last = Some(slot);
+            let changed = self.rate.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            tokio::select! {
+                () = tokio::time::sleep_until(slot) => break,
+                // New rate: draw this slot again from now (memoryless).
+                () = changed => self.last = None,
+            }
         }
-        let now = tokio::time::Instant::now();
-        // After a stall (or a rate change from a very slow rate) restart from
-        // now rather than emitting a burst of overdue slots.
-        let base = match self.last {
-            Some(t) if now.duration_since(t) < Duration::from_secs(1) => t,
-            _ => now,
-        };
-        let slot = base + slot_wait(hz, (self.uniform)());
-        self.last = Some(slot);
-        tokio::time::sleep_until(slot).await;
         let mut out = vec![match rx.try_recv() {
             Ok(t) => Some(t),
             Err(TryRecvError::Empty) => None,
@@ -523,6 +548,26 @@ mod tests {
         let t1 = TokioInstant::now();
         shaper.next(&mut rx).await.unwrap();
         assert!(TokioInstant::now() - t1 < slow / 50);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rate_change_cuts_a_slot_drawn_at_the_former_rate() {
+        let (_tx, mut rx) = mpsc::channel::<LinkFrame>(8);
+        // At 0.1/s with u = 0.99 the slot is 46 s away.
+        let rate = Arc::new(Rate::new(0.1));
+        let mut shaper = Shaper::new(rate.clone(), 0, || 0.99);
+        let t0 = TokioInstant::now();
+        let unlock = async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            rate.set_hz(100.0);
+        };
+        let (out, ()) = tokio::join!(shaper.next(&mut rx), unlock);
+        assert_eq!(out, Some(vec![None]));
+        // 1 s, then a slot drawn at 100/s (46 ms), not 46 s.
+        assert!(TokioInstant::now() - t0 < Duration::from_millis(1100));
+        // The same rate again changes nothing.
+        rate.set_hz(100.0);
+        assert_eq!(rate.hz(), 100.0);
     }
 
     #[test]
