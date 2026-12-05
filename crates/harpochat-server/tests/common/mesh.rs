@@ -280,6 +280,7 @@ pub async fn exchange(
         max: 16,
         surbs: vec![surb.clone()],
         after: None,
+        head: None,
     };
     let (op, bound) = envelope::read_bound(&unsigned).unwrap();
     let fetch = Message::Fetch {
@@ -288,6 +289,7 @@ pub async fn exchange(
         max: 16,
         surbs: vec![surb],
         after: None,
+        head: None,
     };
     send(&mut bob, &forward(cands, &mesh[gw_b].1, &target), &fetch).await;
     let (id, payload) = next_deliver(&mut bob, Duration::from_secs(10))

@@ -356,6 +356,7 @@ mod tests {
             max: 10,
             surbs: vec![surb.clone()],
             after: None,
+            head: None,
         };
         let (op, bound) = envelope::read_bound(&unsigned).unwrap();
         let msg = envelope::encode(&Message::Fetch {
@@ -364,6 +365,7 @@ mod tests {
             max: 10,
             surbs: vec![surb],
             after: None,
+            head: None,
         });
         let p =
             build_forward(&msg, &[f.hop], LOCAL_DELIVERY, &[0], SizeClass::Small, None).unwrap();

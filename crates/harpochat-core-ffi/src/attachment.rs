@@ -54,6 +54,9 @@ pub struct SealedAttachment {
 pub struct AttachmentSizes {
     /// Plaintext bytes per chunk.
     pub chunk_plaintext: u32,
+    /// Header bytes at the start of every chunk (version, bucket, index):
+    /// the `head_len` of a FETCH that only checks which chunks are held.
+    pub chunk_header: u32,
     /// Length of every chunk (one `Large` PUT blob).
     pub chunk_blob: u32,
     /// Largest blob of one `Large` PUT.
@@ -67,6 +70,7 @@ pub struct AttachmentSizes {
 pub fn attachment_sizes() -> AttachmentSizes {
     AttachmentSizes {
         chunk_plaintext: attachment::CHUNK_LEN as u32,
+        chunk_header: attachment::CHUNK_HEADER_LEN as u32,
         chunk_blob: attachment::CHUNK_BLOB_LEN as u32,
         large_put_blob_max: sphinx::max_put_blob_len(SizeClass::Large) as u32,
         small_put_blob_max: sphinx::max_put_blob_len(SizeClass::Small) as u32,
@@ -121,8 +125,9 @@ pub fn attachment_open(key: Vec<u8>, chunks: Vec<Vec<u8>>) -> FfiResult<Vec<u8>>
 }
 
 /// Index of a chunk, from its header (no key needed): to sort a download
-/// or follow its progress.
+/// or follow its progress. Takes a whole chunk or its first 4 bytes alone,
+/// as a FETCH built with `buildFetchHead(keys, 4, ...)` returns them (E28).
 #[uniffi::export]
 pub fn attachment_chunk_index(chunk: Vec<u8>) -> FfiResult<u32> {
-    Ok(u32::from(attachment::chunk_header(&chunk)?.1))
+    Ok(u32::from(attachment::header_of(&chunk)?.1))
 }

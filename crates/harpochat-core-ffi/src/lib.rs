@@ -253,6 +253,7 @@ fn signed_read(keys: &MailboxKeys, unsigned: Message, now: u64) -> FfiResult<Mes
             max,
             surbs,
             after,
+            head,
             ..
         } => Message::Fetch {
             mailbox_id,
@@ -260,6 +261,7 @@ fn signed_read(keys: &MailboxKeys, unsigned: Message, now: u64) -> FfiResult<Mes
             max,
             surbs,
             after,
+            head,
         },
         Message::Ack {
             mailbox_id,
@@ -305,7 +307,7 @@ pub fn build_fetch(
     surbs: Vec<Vec<u8>>,
     now_unix_secs: u64,
 ) -> FfiResult<Vec<u8>> {
-    fetch_message(keys, max, surbs, None, now_unix_secs)
+    fetch_message(keys, max, surbs, None, None, now_unix_secs)
 }
 
 /// Encoded FETCH envelope for the blobs that arrived after `after_blob_id`
@@ -320,7 +322,29 @@ pub fn build_fetch_after(
     now_unix_secs: u64,
 ) -> FfiResult<Vec<u8>> {
     let after = fixed::<16>(&after_blob_id)?;
-    fetch_message(keys, max, surbs, Some(after), now_unix_secs)
+    fetch_message(keys, max, surbs, Some(after), None, now_unix_secs)
+}
+
+/// Encoded FETCH envelope returning only the first `head_len` bytes of each
+/// blob (E28, 1 to 64): to check which blobs a mailbox holds without
+/// downloading them. With `head_len` = 4 on an attachment mailbox, each
+/// returned blob is a chunk header: `attachmentChunkIndex` reads its index.
+/// `after_blob_id` as in [`build_fetch_after`], or `None` from the oldest.
+/// The reply is an ordinary `FetchResponse`, up to 64 heads per reply.
+#[uniffi::export]
+pub fn build_fetch_head(
+    keys: &FfiMailboxKeys,
+    head_len: u8,
+    max: u16,
+    after_blob_id: Option<Vec<u8>>,
+    surbs: Vec<Vec<u8>>,
+    now_unix_secs: u64,
+) -> FfiResult<Vec<u8>> {
+    if head_len == 0 || head_len > envelope::MAX_HEAD {
+        return Err(FfiError::InvalidArgument);
+    }
+    let after = after_blob_id.map(|a| fixed::<16>(&a)).transpose()?;
+    fetch_message(keys, max, surbs, after, Some(head_len), now_unix_secs)
 }
 
 fn fetch_message(
@@ -328,6 +352,7 @@ fn fetch_message(
     max: u16,
     surbs: Vec<Vec<u8>>,
     after: Option<[u8; 16]>,
+    head: Option<u8>,
     now: u64,
 ) -> FfiResult<Vec<u8>> {
     let unsigned = Message::Fetch {
@@ -336,6 +361,7 @@ fn fetch_message(
         max,
         surbs,
         after,
+        head,
     };
     encode_checked(&signed_read(&keys.0, unsigned, now)?)
 }

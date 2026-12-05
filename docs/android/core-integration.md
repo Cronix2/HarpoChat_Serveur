@@ -353,7 +353,8 @@ atténuée. Un observateur voit qu'un téléphone envoie ou reçoit des paquets 
 val bucket = attachmentBucketFor(bytes.size.toULong())  // K256, M1, M4, ou null au-delà de 4 Mio
 val sealed = attachmentSeal(bytes, bucket!!)            // SealedAttachment(key, chunks)
 attachmentChunkCount(len, bucket)                       // 9, 33 ou 132 ; TooLarge si len dépasse
-attachmentChunkIndex(chunk)                             // index lu dans l'en-tête, sans clé
+attachmentChunkIndex(chunk)                             // index lu dans l'en-tête, sans clé ;
+                                                        // morceau entier ou ses 4 premiers octets (E28)
 attachmentOpen(key, chunks)                             // ordre quelconque ; tous les morceaux
 attachmentSizes()                                       // tailles ci-dessous
 ```
@@ -363,6 +364,7 @@ attachmentSizes()                                       // tailles ci-dessous
 | Paliers (`attachmentBucketCapacity`) | 256 Kio (262 144 o), 1 Mio, 4 Mio. C'est aussi le plafond |
 | Morceaux par palier | **9**, **33**, **132** : toujours le même nombre, quelle que soit la taille réelle |
 | Clair par morceau (`chunkPlaintext`) | 32 000 o |
+| En-tête de chaque morceau (`chunkHeader`) | 4 o : version, palier, index (u16 BE). C'est le `headLen` d'une vérification (§11.2) |
 | Taille de chaque morceau (`chunkBlob`) | **32 020 o** : en-tête de 4 o (version, palier, index), chiffré, étiquette GCM de 16 o |
 | Blob max d'une PUT `Large` (`largePutBlobMax`) | 32 120 o (1 400 o en `Small`) |
 
@@ -403,8 +405,29 @@ attachmentSizes()                                       // tailles ci-dessous
 6. **Quotas** :
    - 1 000 blobs ou 50 Mo par boîte et par jour, donc largement de quoi loger un média de 4 Mio ;
    - la RAM d'un nœud est bornée (128 Mio sur harpo2 et harpo3) : un PUT refusé ne reçoit aucune
-     réponse. Vérifiez par un `FETCH` que tous les morceaux sont bien là avant d'envoyer le message
-     qui porte la clé.
+     réponse. Vérifiez que tous les morceaux sont bien là (étape 7) avant d'envoyer le message qui
+     porte la clé.
+7. **Vérification par en-têtes (E28)** : sans retélécharger les morceaux.
+
+   ```kotlin
+   val fetch = buildFetchHead(keys, attachmentSizes().chunkHeader.toUByte(), 1000u,
+                              afterBlobId = null, surbs, now)   // 1 à 3 SURB, paquet Small
+   // Réponse : un FetchResponse ordinaire ; chaque blob = les 4 premiers octets d'un morceau.
+   val held = blobs.map { attachmentChunkIndex(it.blob) }.toSet()
+   val missing = (0 until chunkCount).filter { it.toUInt() !in held }   // à renvoyer
+   ```
+
+   - La réplique met jusqu'à 64 en-têtes par réponse : `Small` s'ils y tiennent, sinon `Large`.
+     Un média M4 (132 morceaux) tient donc en 3 réponses, et 3 SURB suffisent, dans un paquet `Small`.
+   - `more = true` : relancez avec `afterBlobId` = l'`id` du dernier en-tête reçu sur le SURB de
+     plus haut rang, comme pour une relève normale.
+   - `headLen` va de 1 à 64 (`InvalidArgument` sinon). Le champ est couvert par la signature de
+     lecture : un nœud ne peut pas transformer une vérification en relève complète, ni l'inverse.
+   - **Nœud antérieur à v0.5.0** : il ne connaît pas le champ, refuse la requête et **ne répond
+     pas**. Prévoyez un délai, puis repliez-vous sur la vérification par `buildFetch`.
+8. **Débit d'envoi d'un M4** : 5 morceaux/s au plus. Chaque lien entre nœuds envoie 10 trames/s,
+   partagées par tout le trafic : à 10/s, un envoi de 132 morceaux par réplique ferait attendre les
+   messages des autres utilisateurs derrière lui.
 
 ## 5. Ce qui arrive ensuite
 

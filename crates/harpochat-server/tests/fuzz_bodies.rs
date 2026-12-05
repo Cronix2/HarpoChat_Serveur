@@ -74,6 +74,7 @@ fn seeds() -> Vec<Vec<u8>> {
         max: 8,
         surbs: vec![vec![9; sphinx::surb_len()]],
         after: None,
+        head: None,
     };
     let sponsor = SigningKey::generate();
     let token = encode_token(&Signed::sign(

@@ -101,6 +101,7 @@ impl Client {
             max: 64,
             surbs: vec![surb.clone()],
             after: None,
+            head: None,
         };
         let (op, bound) = envelope::read_bound(&unsigned)?;
         self.send_message(&Message::Fetch {
@@ -109,6 +110,7 @@ impl Client {
             max: 64,
             surbs: vec![surb],
             after: None,
+            head: None,
         })
         .await
         .ok()?;
