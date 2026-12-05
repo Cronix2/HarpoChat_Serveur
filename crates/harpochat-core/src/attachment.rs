@@ -153,6 +153,20 @@ pub fn chunk_header(chunk: &[u8]) -> Result<(Bucket, u16)> {
     if chunk.len() != CHUNK_BLOB_LEN {
         return Err(CoreError::Malformed);
     }
+    parse_header(chunk)
+}
+
+/// Bucket and index from a whole chunk or from its first
+/// [`CHUNK_HEADER_LEN`] bytes alone, as a FETCH with `head` returns them
+/// (E28): to see which chunks a mailbox holds without downloading them.
+pub fn header_of(bytes: &[u8]) -> Result<(Bucket, u16)> {
+    if bytes.len() != CHUNK_HEADER_LEN && bytes.len() != CHUNK_BLOB_LEN {
+        return Err(CoreError::Malformed);
+    }
+    parse_header(bytes)
+}
+
+fn parse_header(chunk: &[u8]) -> Result<(Bucket, u16)> {
     if chunk[0] != VERSION {
         return Err(CoreError::UnsupportedVersion);
     }
@@ -287,5 +301,13 @@ mod tests {
             chunk_header(&chunks[4][..100]).err(),
             Some(CoreError::Malformed)
         );
+        // The 4-byte head alone (E28) gives the same answer.
+        assert_eq!(
+            header_of(&chunks[4][..CHUNK_HEADER_LEN]).unwrap(),
+            (Bucket::K256, 4)
+        );
+        assert_eq!(header_of(&chunks[4]).unwrap(), (Bucket::K256, 4));
+        assert_eq!(header_of(&chunks[4][..3]).err(), Some(CoreError::Malformed));
+        assert_eq!(header_of(&[1, 0, 0, 9]).err(), Some(CoreError::Malformed));
     }
 }

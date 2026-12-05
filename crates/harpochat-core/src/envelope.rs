@@ -21,6 +21,8 @@ pub const MAX_SURBS: usize = 16;
 pub const MAX_IDS: usize = 64;
 /// Maximum blobs in one FETCH_RESPONSE or PUSH.
 pub const MAX_BLOBS: usize = 64;
+/// Largest `head` of a FETCH (E28): leading bytes returned per blob.
+pub const MAX_HEAD: u8 = 64;
 
 /// A blob held by a mailbox, as returned to its owner.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -59,6 +61,10 @@ pub enum Message {
         /// Only blobs that arrived after this one (E26); from the oldest
         /// if it is no longer held. `None`: from the oldest.
         after: Option<[u8; 16]>,
+        /// Only the first `head` bytes of each blob (E28, 1..=[`MAX_HEAD`]):
+        /// to check which blobs a mailbox holds without downloading them.
+        /// `None`: whole blobs.
+        head: Option<u8>,
     },
     /// 0x03 — delete blobs after reception.
     Ack {
@@ -159,6 +165,8 @@ struct FetchBody {
     surbs: Vec<Vec<u8>>,
     #[serde(default, skip_serializing_if = "Option::is_none", with = "opt_id")]
     after: Option<[u8; 16]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    head: Option<u8>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -249,12 +257,14 @@ pub fn encode(msg: &Message) -> Vec<u8> {
             max,
             surbs,
             after,
+            head,
         } => cbor::to_vec(&FetchBody {
             mailbox_id,
             read_auth,
             max,
             surbs,
             after,
+            head,
         }),
         Message::Ack {
             mailbox_id,
@@ -325,12 +335,16 @@ pub fn decode(bytes: &[u8]) -> Result<Message> {
         0x02 => {
             let p: FetchBody = cbor::from_slice(b, max)?;
             limit(p.surbs.len(), MAX_SURBS)?;
+            if p.head.is_some_and(|h| h == 0 || h > MAX_HEAD) {
+                return Err(CoreError::Malformed);
+            }
             Message::Fetch {
                 mailbox_id: p.mailbox_id,
                 read_auth: p.read_auth,
                 max: p.max,
                 surbs: p.surbs,
                 after: p.after,
+                head: p.head,
             }
         }
         0x03 => {
@@ -391,18 +405,26 @@ pub fn decode(bytes: &[u8]) -> Result<Message> {
 
 /// The data a read authorisation is bound to (see [`ReadOp`]), or `None`
 /// for messages that carry no read authorisation. The optional `after`
-/// (FETCH) and `subscriber` (SUBSCRIBE) come last, only when present: a
-/// message without them is bound exactly as before. SURBs have a fixed
-/// length (the node refuses others), so the bound stays unambiguous.
+/// and `head` (FETCH, `head` as `'h' ‖ n`) and `subscriber` (SUBSCRIBE)
+/// come last, only when present: a message without them is bound exactly
+/// as before. SURBs have a fixed length (the node refuses others), so the
+/// bound stays unambiguous.
 pub fn read_bound(msg: &Message) -> Option<(ReadOp, Vec<u8>)> {
     match msg {
         Message::Fetch {
-            max, surbs, after, ..
+            max,
+            surbs,
+            after,
+            head,
+            ..
         } => {
             let mut b = max.to_be_bytes().to_vec();
             surbs.iter().for_each(|s| b.extend_from_slice(s));
             if let Some(id) = after {
                 b.extend_from_slice(id);
+            }
+            if let Some(n) = head {
+                b.extend_from_slice(&[b'h', *n]);
             }
             Some((ReadOp::Fetch, b))
         }
@@ -461,6 +483,7 @@ mod tests {
             max: 5,
             surbs: vec![vec![1; 10], vec![2; 10]],
             after: None,
+            head: None,
         });
     }
 
@@ -543,6 +566,7 @@ mod tests {
                     max: 1,
                     surbs: vec![],
                     after: None,
+                    head: None,
                 },
                 0x02,
             ),
@@ -635,6 +659,7 @@ mod tests {
             max: 1,
             surbs: vec![vec![0; 4]; MAX_SURBS + 1],
             after: None,
+            head: None,
         };
         assert_eq!(decode(&encode(&m)), Err(CoreError::TooLarge));
     }
@@ -659,6 +684,7 @@ mod tests {
             max: 5,
             surbs: vec![vec![0xA1, 0xA2], vec![0xB1]],
             after: None,
+            head: None,
         };
         assert_eq!(
             read_bound(&fetch),
@@ -703,6 +729,7 @@ mod tests {
             max: 5,
             surbs: vec![vec![0xA1; 4]],
             after,
+            head: None,
         };
         let sub = |subscriber| Message::Subscribe {
             mailbox_id: k.mailbox_id(),
@@ -771,5 +798,32 @@ mod tests {
             body,
         });
         assert!(decode(&env).is_err());
+    }
+
+    #[test]
+    fn fetch_head_roundtrips_is_bound_and_bounded() {
+        let k = keys();
+        let ra = sign_read(&k, ReadOp::Fetch, b"", 1, [3; 16]);
+        let fetch = |after, head| Message::Fetch {
+            mailbox_id: k.mailbox_id(),
+            read_auth: ra.clone(),
+            max: 5,
+            surbs: vec![vec![0xA1; 4]],
+            after,
+            head,
+        };
+        rt(fetch(None, Some(4)));
+        rt(fetch(Some([7; 16]), Some(MAX_HEAD)));
+        let (_, b0) = read_bound(&fetch(None, None)).unwrap();
+        let (_, b1) = read_bound(&fetch(None, Some(4))).unwrap();
+        assert_eq!(b1, [b0.clone(), vec![b'h', 4]].concat());
+        let (_, b2) = read_bound(&fetch(Some([7; 16]), Some(4))).unwrap();
+        assert_eq!(b2, [b0, vec![7; 16], vec![b'h', 4]].concat());
+        for bad in [0, MAX_HEAD + 1] {
+            assert_eq!(
+                decode(&encode(&fetch(None, Some(bad)))),
+                Err(CoreError::Malformed)
+            );
+        }
     }
 }

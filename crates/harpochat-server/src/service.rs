@@ -281,15 +281,16 @@ impl MailboxService {
                 max,
                 surbs,
                 after,
+                head,
             } => {
                 // Fixed-length SURBs only: this keeps the signed bound
-                // unambiguous now that `after` may follow them.
+                // unambiguous now that `after` and `head` may follow them.
                 if !surbs.iter().all(|s| s.len() == surb_len())
                     || !self.authorised_read(&mailbox_id, bound, &read_auth, now)
                 {
                     return Vec::new();
                 }
-                self.fetch_replies(&mailbox_id, max as usize, after, surbs, now)
+                self.fetch_replies(&mailbox_id, max as usize, after, head, surbs, now)
             }
             Message::Ack {
                 mailbox_id,
@@ -330,22 +331,27 @@ impl MailboxService {
         mailbox_id: &[u8; 32],
         max: usize,
         after: Option<[u8; 16]>,
+        head: Option<u8>,
         surbs: Vec<Vec<u8>>,
         now: u64,
     ) -> Vec<Reply> {
         let fits = |blobs: &[StoredBlob], class: SizeClass| {
-            envelope::encode(&Message::FetchResponse {
-                blobs: blobs.to_vec(),
-                more: true,
-            })
-            .len()
-                <= max_message_len(class)
+            blobs.len() <= envelope::MAX_BLOBS
+                && envelope::encode(&Message::FetchResponse {
+                    blobs: blobs.to_vec(),
+                    more: true,
+                })
+                .len()
+                    <= max_message_len(class)
         };
-        let mut queue = self
-            .store
-            .fetch(mailbox_id, max, after, now)
-            .into_iter()
-            .peekable();
+        let mut found = self.store.fetch(mailbox_id, max, after, now);
+        if let Some(n) = head {
+            found
+                .iter_mut()
+                .for_each(|b| b.blob.truncate(usize::from(n)));
+            return Self::head_replies(&found, surbs, fits);
+        }
+        let mut queue = found.into_iter().peekable();
         let mut replies = Vec::new();
         for surb in surbs {
             let mut batch: Vec<StoredBlob> = Vec::new();
@@ -386,6 +392,44 @@ impl MailboxService {
         }
         replies
     }
+
+    /// E28: blob heads, as many per reply as fit (at most
+    /// [`envelope::MAX_BLOBS`]), in a Small reply when they fit one,
+    /// otherwise in a Large one.
+    fn head_replies(
+        found: &[StoredBlob],
+        surbs: Vec<Vec<u8>>,
+        fits: impl Fn(&[StoredBlob], SizeClass) -> bool,
+    ) -> Vec<Reply> {
+        let mut rest = found;
+        let mut replies = Vec::new();
+        for surb in surbs {
+            let mut n = rest.len().min(envelope::MAX_BLOBS);
+            let class = if fits(&rest[..n], SizeClass::Small) {
+                SizeClass::Small
+            } else {
+                SizeClass::Large
+            };
+            while n > 0 && !fits(&rest[..n], class) {
+                n -= 1;
+            }
+            let (batch, tail) = rest.split_at(n);
+            rest = tail;
+            replies.push(Reply {
+                surb,
+                message: envelope::encode(&Message::FetchResponse {
+                    blobs: batch.to_vec(),
+                    more: !rest.is_empty(),
+                }),
+                push: false,
+                class,
+            });
+            if rest.is_empty() || n == 0 {
+                break;
+            }
+        }
+        replies
+    }
 }
 
 #[cfg(test)]
@@ -419,12 +463,27 @@ mod tests {
         ts: u64,
         after: Option<[u8; 16]>,
     ) -> Message {
+        fetch_with(k, signer, surbs, nonce, ts, after, None, 64)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn fetch_with(
+        k: &MailboxKeys,
+        signer: &MailboxKeys,
+        surbs: usize,
+        nonce: u8,
+        ts: u64,
+        after: Option<[u8; 16]>,
+        head: Option<u8>,
+        max: u16,
+    ) -> Message {
         let unsigned = Message::Fetch {
             mailbox_id: k.mailbox_id(),
             read_auth: sign_read(signer, ReadOp::Fetch, b"", ts, [0; 16]),
-            max: 64,
+            max,
             surbs: vec![vec![0x5C; surb_len()]; surbs],
             after,
+            head,
         };
         let (op, bound) = envelope::read_bound(&unsigned).unwrap();
         let Message::Fetch {
@@ -447,6 +506,7 @@ mod tests {
             max,
             surbs,
             after,
+            head,
         }
     }
 
@@ -892,6 +952,7 @@ mod tests {
             max,
             surbs: sb,
             after: Some(first),
+            head: None,
         };
         assert!(s.handle(forged, NOW).is_empty());
         // A token swapped on a signed SUBSCRIBE: silent, nothing stored.
@@ -927,6 +988,7 @@ mod tests {
             max: 64,
             surbs: vec![vec![0x5C; surb_len() + 16]],
             after: None,
+            head: None,
         };
         let (op, bound) = envelope::read_bound(&unsigned).unwrap();
         let Message::Fetch {
@@ -941,6 +1003,7 @@ mod tests {
             max: 64,
             surbs,
             after: None,
+            head: None,
         };
         assert!(s.handle(msg, NOW).is_empty());
     }
@@ -978,5 +1041,83 @@ mod tests {
         let r = s.handle(fetch(&k, &k, 1, 11, NOW), NOW);
         assert_eq!((r.len(), r[0].class), (1, SizeClass::Small));
         assert!(blobs_of(&r[0]).1);
+    }
+
+    #[test]
+    fn head_fetch_returns_only_the_first_bytes_of_each_blob() {
+        let mut s = MailboxService::new(&Limits::default());
+        let k = keys();
+        // 132 attachment-sized blobs, each starting with its index.
+        let blob = |i: u16| {
+            let mut b = vec![0xEE; 32_020];
+            b[..4].copy_from_slice(&[1, 2, (i >> 8) as u8, i as u8]);
+            b
+        };
+        for i in 0..132u16 {
+            let mut nonce = [0; 16];
+            nonce[..2].copy_from_slice(&i.to_be_bytes());
+            let b = blob(i);
+            s.handle(
+                Message::Put {
+                    mailbox_id: k.mailbox_id(),
+                    write_auth: sign_put(&k, &b, nonce),
+                    blob: b,
+                },
+                NOW,
+            );
+        }
+        let r = s.handle(fetch_with(&k, &k, 3, 10, NOW, None, Some(4), 1000), NOW);
+        let mut heads = Vec::new();
+        for (n, x) in r.iter().enumerate() {
+            assert!(x.message.len() <= max_message_len(x.class));
+            let (blobs, more) = blobs_of(x);
+            assert!(blobs.len() <= envelope::MAX_BLOBS);
+            assert_eq!(more, n + 1 < r.len());
+            heads.extend(blobs);
+        }
+        assert_eq!(r.len(), 3, "64 + 64 + 4 heads");
+        let want: Vec<Vec<u8>> = (0..132u16).map(|i| blob(i)[..4].to_vec()).collect();
+        assert_eq!(heads, want);
+        // One SURB: the first 64 heads, and `more`.
+        let r = s.handle(fetch_with(&k, &k, 1, 11, NOW, None, Some(4), 1000), NOW);
+        assert_eq!(r.len(), 1);
+        let (blobs, more) = blobs_of(&r[0]);
+        assert_eq!((blobs.len(), more), (64, true));
+        // With `after`: only the newer heads; the blobs are still all held.
+        let ids = ids_of(&r[0]);
+        let r = s.handle(
+            fetch_with(&k, &k, 2, 12, NOW, Some(ids[63]), Some(4), 1000),
+            NOW,
+        );
+        let rest: Vec<Vec<u8>> = r.iter().flat_map(|x| blobs_of(x).0).collect();
+        assert_eq!(rest, want[64..].to_vec());
+        let r = s.handle(fetch(&k, &k, 1, 13, NOW), NOW);
+        assert_eq!(blobs_of(&r[0]).0[0], blob(0));
+    }
+
+    #[test]
+    fn signature_covers_head() {
+        let mut s = MailboxService::new(&Limits::default());
+        let k = keys();
+        s.handle(put(&k, b"one", 1), NOW);
+        let Message::Fetch {
+            mailbox_id,
+            read_auth,
+            max,
+            surbs: sb,
+            ..
+        } = fetch(&k, &k, 1, 11, NOW)
+        else {
+            unreachable!()
+        };
+        let forged = Message::Fetch {
+            mailbox_id,
+            read_auth,
+            max,
+            surbs: sb,
+            after: None,
+            head: Some(4),
+        };
+        assert!(s.handle(forged, NOW).is_empty());
     }
 }

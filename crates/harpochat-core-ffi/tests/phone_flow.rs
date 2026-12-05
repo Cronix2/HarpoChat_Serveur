@@ -574,6 +574,46 @@ async fn attachment_round_trip_in_large_packets() {
     bob.send(FfiFrameKind::CoverRate, cover_rate_body(10.0).unwrap())
         .await;
     let keys = FfiMailboxKeys::derive(secret, epoch).unwrap();
+
+    // E28: which chunks the mailbox holds, from their 4-byte headers alone,
+    // in one Small FETCH and one reply.
+    let hs = surbs_for(&bob, &hop, 1);
+    let fetch = build_fetch_head(
+        &keys,
+        sizes.chunk_header as u8,
+        1000,
+        None,
+        hs.iter().map(|(_, s)| s.surb.clone()).collect(),
+        now(),
+    )
+    .unwrap();
+    let pkt = build_forward(
+        fetch,
+        vec![hop.clone()],
+        local_delivery(),
+        vec![0],
+        FfiSizeClass::Small,
+    )
+    .unwrap();
+    bob.send(FfiFrameKind::Sphinx, pkt).await;
+    match reply_on(&mut bob, &hs).await {
+        FfiMessage::FetchResponse { blobs, more } => {
+            assert!(!more);
+            assert!(blobs.iter().all(|b| b.blob.len() == 4));
+            let mut held: Vec<u32> = blobs
+                .iter()
+                .map(|b| attachment_chunk_index(b.blob.clone()).unwrap())
+                .collect();
+            held.sort_unstable();
+            assert_eq!(held, (0..n as u32).collect::<Vec<_>>());
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+    assert_eq!(
+        build_fetch_head(&keys, 0, 1, None, vec![], now()).err(),
+        Some(FfiError::InvalidArgument)
+    );
+
     let surbs = surbs_for(&bob, &hop, n);
     let fetch = build_fetch(
         &keys,
