@@ -167,6 +167,13 @@ voit donc le même flux de trames, que vous receviez du courrier ou non.
   Envoyez-la **à chaque connexion**, juste après `RegisterInbox` (le réglage n'est pas mémorisé).
   La gateway borne la valeur à sa configuration (par défaut entre 0,05 et 10 trames/s).
   Une valeur malformée ferme le lien. Sans `CoverRate`, la gateway applique son défaut (1/s).
+- **Un nouveau λ s'applique tout de suite** (depuis v0.5.1). Avant cette version, la gateway
+  attendait d'abord le créneau tiré à l'ancien débit : en sortant de 0,1/s, 10 s en moyenne et
+  parfois une minute.
+- **La file descendante est commune à tout ce qui vous revient** : réponses FETCH, PUSH, retours de
+  vos loops, `Directory`. À λ = 0,1/s, chaque trame en attente coûte environ 10 s à celles qui la
+  suivent, et la gateway ne vide la file d'un coup qu'à partir de 16 trames. Ne baissez λ qu'une
+  fois les réponses attendues arrivées.
 - **Compromis à régler côté app** (spec §6.3). Une trame fait 2 Ko et une trame réelle attend en
   moyenne 1/λ :
 
