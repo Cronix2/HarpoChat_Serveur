@@ -22,13 +22,14 @@ required-features = ["cli"]
 cli = ["uniffi/cli"]
 
 [dependencies]
-harpochat-core = { path = "../harpochat-core", version = "0.5.0" }
+harpochat-core = { path = "../harpochat-core", version = "0.6.0" }
 uniffi = { workspace = true }
 thiserror = { workspace = true }
 vodozemac = { workspace = true }
+zeroize = { workspace = true }
 
 [dev-dependencies]
-harpochat-server = { path = "../harpochat-server", version = "0.5.0" }
+harpochat-server = { path = "../harpochat-server", version = "0.6.0" }
 tokio = { workspace = true }
 tokio-tungstenite = { workspace = true }
 futures-util = { workspace = true }

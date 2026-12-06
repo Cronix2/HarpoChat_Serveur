@@ -10,6 +10,7 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+pub mod app;
 pub mod attachment;
 pub mod bootstrap;
 pub mod cbor;

@@ -972,7 +972,7 @@ dependencies = [
 
 [[package]]
 name = "harpochat-core"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "aes-gcm",
  "blake2",
@@ -998,7 +998,7 @@ dependencies = [
 
 [[package]]
 name = "harpochat-core-ffi"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "futures-util",
  "harpochat-core",
@@ -1011,11 +1011,12 @@ dependencies = [
  "tokio-tungstenite",
  "uniffi",
  "vodozemac",
+ "zeroize",
 ]
 
 [[package]]
 name = "harpochat-server"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "ciborium",
  "clap",
