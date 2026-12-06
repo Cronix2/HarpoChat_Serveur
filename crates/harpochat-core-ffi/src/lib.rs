@@ -26,6 +26,7 @@ use harpochat_core::{cbor, sphinx, CoreError};
 
 uniffi::setup_scaffolding!();
 
+pub mod appcrypto;
 pub mod attachment;
 pub mod megolm;
 pub mod olm;

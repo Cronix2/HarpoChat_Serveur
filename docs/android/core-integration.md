@@ -439,6 +439,98 @@ attachmentSizes()                                       // tailles ci-dessous
    partagées par tout le trafic : à 10/s, un envoi de 132 morceaux par réplique ferait attendre les
    messages des autres utilisateurs derrière lui.
 
+## 12. Chiffrement de l'app dans le noyau (v0.6.0)
+
+Décision du porteur du projet (2026-12-06) : le chiffrement que l'app faisait encore en Kotlin
+(`Crypto.kt`, BouncyCastle) passe dans le noyau, sous forme d'opérations de haut niveau. Les formats
+sont **identiques octet pour octet** à ceux de l'app avant v0.6.0 : les contacts et les groupes
+existants continuent de fonctionner. Les nœuds ne voient rien de ces formats, qui sont à l'intérieur
+des blobs.
+
+- **Restent dans l'app** : le coffre (PBKDF2, Keystore) et le code de sécurité (SHA-512 itéré).
+- **Preuve d'équivalence** : les vecteurs de l'équipe Android, `crypto-vectors.json` (toute l'aléa
+  fixé), sont repris tels quels dans `crates/harpochat-core/tests/data/app-crypto-vectors.json`.
+  Chaque blob s'ouvre, et le rescellement avec le même nonce redonne les mêmes octets, via le noyau
+  comme via les fonctions exportées.
+- **`testNonce`** : toutes les fonctions qui scellent le prennent en dernier paramètre. Passez
+  toujours `null` dans l'app : le noyau tire alors un nonce aléatoire. Une valeur de 12 o ne sert
+  qu'à rejouer des vecteurs : réutiliser un nonce sous la même clé casse AES-GCM.
+- **Tailles** : tout blob scellé fait 256, 512, 1 024 ou 1 400 o. Le clair bourré tient au plus en
+  1 370 o, soit 1 369 o de corps pour une enveloppe de contact ou un contenu de groupe (`TooLarge`
+  au-delà).
+- **Erreurs** :
+  - `BadSignature` : mauvaise clé, blob altéré, ou blob d'un autre format (chaque format a ses propres
+    données associées) ;
+  - `Malformed` : contenu trop court, longueur annoncée qui dépasse, sorte de groupe 0, ou clé
+    éphémère d'ordre faible à l'appairage ;
+  - `UnsupportedVersion` : octet de version différent de 2 dans une demande ou une acceptation ;
+  - `InvalidArgument` : une clé, un identifiant ou un nonce qui n'a pas la bonne longueur.
+
+### 12.1 Appairage (spec §9)
+
+```kotlin
+val inv = pairingInviteKeys(s)                     // inviteId (hex), requestBox, requestKey
+// B
+val eph = x25519Keypair()                          // privateKey à garder jusqu'à la fin, puis effacer
+val req = PairingRequest(eph.publicKey, kB, idOlmB, otkB, nomB)
+val reqBlob = pairingRequestSeal(s, req, null)     // à déposer dans requestBox
+// A
+val r = pairingRequestOpen(s, reqBlob)
+val resp = pairingResponseKeys(s, r.kB)            // responseBox, responseKey
+val accBlob = pairingAcceptSeal(s, r.kB, PairingAccept(ephA.publicKey, idOlmA, preKeyMsg, nomA), null)
+// B
+val acc = pairingAcceptOpen(s, kB, accBlob)
+// Les deux
+pairingSas(s, req)                                 // "976 786"
+val sec = pairingSecrets(s, monEphPrive, sonEphPublic, inviter = estA, idOlmA, idOlmB)
+// sec.root, a2bBox, b2aBox, a2bKey, b2aKey, threadId (hex). A envoie par a2b, B par b2a.
+```
+
+- Les noms sont coupés à 64 octets UTF-8 sans casser un caractère, au scellement. À l'ouverture, un
+  UTF-8 invalide est remplacé par `�`, comme le faisait Kotlin.
+- `pairingSecrets` refuse un secret X25519 nul (`Malformed`).
+
+### 12.2 Enveloppes d'un contact
+
+```kotlin
+val blob = contactEnvelopeSeal(sec.a2bKey, olmType, olmBody, null)
+val (olmType, body) = contactEnvelopeOpen(sec.a2bKey, blob)   // ContactOpened
+```
+
+Format : `seal(clé de sens, pad(type Olm ‖ corps), "calc-msg-v2")`. Un clair débourré de moins de
+2 o est refusé.
+
+### 12.3 Groupes
+
+```kotlin
+val k = groupKeys(secret, gid)                         // groupBox, envelopeKey ; gid = 16 o
+groupSubscriberToken(signingSeed, k.groupBox)          // 16 o
+val blob = groupEnvelopeSeal(k.envelopeKey, kind, content, null)   // kind 1..255, numéroté par l'app
+val (kind, content) = groupEnvelopeOpen(k.envelopeKey, blob)        // GroupOpened
+
+groupSigningPublic(seed)                               // clé publique Ed25519 d'un membre
+groupContentRank(content)                              // 1er octet : rang de l'expéditeur
+groupSessionContent(seed, gid, gen, rank, megolmKey) / groupSessionVerify(content, gid, gen, signer)
+groupRecogCode(cléDeSens, gid)                         // 8 o
+groupRecogContent(seed, gid, gen, rank, codes)         // ≤ 64 codes, complétés d'aléa et mélangés
+groupRecogVerify(content, gid, gen, signer)            // GroupRecog(rank, 64 codes)
+groupLeaveContent(seed, gid, gen, rank) / groupLeaveVerify(...)          // rang qui part
+groupTransferContent(seed, gid, gen, from, to) / groupTransferVerify(...) // GroupTransfer(from, to)
+```
+
+- Vérifiez toujours avec la clé du rang lu par `groupContentRank`. Une signature est liée au groupe,
+  à la génération et au rang : changer l'un d'eux donne `BadSignature`.
+- Les signatures sont Ed25519 pur (RFC 8032), déterministes. La vérification est stricte : clés
+  d'ordre faible et signatures non canoniques refusées.
+- MSG (`rang ‖ message Megolm`) n'a pas de signature propre : il n'y a rien à appeler dans le noyau.
+- `groupRecogCode` prend la même clé de sens que l'app avant v0.6.0 (dans les vecteurs : `a2bKey`).
+
+### 12.4 Hachages et bourrage
+
+`sha256(data)`, `hmacSha256(key, data)` (noms de groupe, empreinte des blobs pour l'ACK),
+`padMessage(data)` / `unpadMessage(padded)` si vous en avez encore besoin hors des formats ci-dessus.
+Il n'y a pas de signature Ed25519 générique : dites-le si un usage hors groupes en a besoin.
+
 ## 5. Ce qui arrive ensuite
 
 | Phase | Pour vous |
@@ -452,3 +544,4 @@ attachmentSizes()                                       // tailles ci-dessous
 | N2 (Olm) | **Fait** : voir §9. `OlmAccount` / `OlmSession` (vodozemac), à la place de `PairCipher`. |
 | Pièces jointes | **Fait** : `attachmentSeal` / `attachmentOpen` et réponses FETCH en `Large` (§11, E27). |
 | Groupes | **Fait** : boîte partagée, avec `buildSubscribeWithToken` et `buildFetchAfter` (§8.4, E25, E26), et Megolm avec `GroupSession` / `InboundGroupSession` (§10). |
+| Chiffrement de l'app | **Fait (v0.6.0)** : appairage, enveloppes de contact et de groupe, bourrage, SHA-256 et HMAC dans le noyau (§12). BouncyCastle peut quitter l'app. |
