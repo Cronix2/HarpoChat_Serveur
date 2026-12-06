@@ -181,7 +181,8 @@ voit donc le même flux de trames, que vous receviez du courrier ou non.
 |---|---|---|---|
 | 2 /s | ≈ 15 Mo/h | 0,5 s | conversation ouverte |
 | 1 /s | ≈ 7 Mo/h | 1 s | app au premier plan |
-| 0,1 /s | ≈ 0,7 Mo/h | 10 s | arrière-plan |
+| 0,5 /s | ≈ 3,6 Mo/h | 2 s | app verrouillée (choix de l'app depuis le 2026-12-06, en envoi comme en réception) |
+| 0,1 /s | ≈ 0,7 Mo/h | 10 s | arrière-plan, débit le plus économe |
 | 0,05 /s | ≈ 0,35 Mo/h | 20 s | économie maximale |
 
 ### 8.2 Ce que vous envoyez : votre propre couverture (spec §6.3)
@@ -202,7 +203,9 @@ Le serveur ne peut pas masquer votre trafic montant : c'est à l'app de le faire
      un PUSH attendait alors 20 à 30 s derrière eux (latence moyenne 1/(λ − flux descendant)).
      Sans loops, le PUSH ne fait la queue que derrière les autres PUSH : mesuré à 1 à 2 s le plus
      souvent, 10 s au pire. Les loops reprennent à l'ouverture de l'app. Le flux observable ne
-     change pas : la gateway envoie du padding à la place des retours.
+     change pas : la gateway envoie du padding à la place des retours. Cela reste vrai à 0,5/s :
+     avec moitié de loops, leurs retours (0,25/s) occuperaient la moitié du lien descendant, et un
+     PUSH attendrait environ 4 s au lieu de 2 s en moyenne.
 3. **Pertes :** un loop non revenu après Σ`delaysMs` + 10 s est perdu. Comptez-le contre chaque
    nœud de sa route (hors gateway). Un nœud qui perd plus de 75 % de vos loops, sur au moins
    10 essais, est évité dans vos routes. Les nœuds font la même chose de leur côté. Ne publiez
